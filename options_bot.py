@@ -291,6 +291,18 @@ def filter_liquid_universe(tickers, progress=print):
                 continue  # one bad symbol in a batch shouldn't drop the whole batch
     return liquid
 
+class PortfolioLoadError(Exception):
+    """Raised when portfolio.json (or the PORTFOLIO_JSON secret) EXISTS but isn't valid
+    JSON -- distinct from load_portfolio() returning None, which means no portfolio
+    config was found at all. These are two very different problems ('you have no
+    positions configured' vs. 'your positions file is broken and needs a syntax fix')
+    and got flattened into the same generic 'not found or is empty' message before this
+    fix -- actively misleading the one time it mattered (see TODO.md: real portfolio.json
+    syntax errors have already happened live). Callers should catch this and surface the
+    real parse error instead."""
+    pass
+
+
 def load_portfolio():
     # On Streamlit Cloud, real position data comes from a secret (never committed to the
     # public repo). Locally, the CLI keeps reading portfolio.json as before.
@@ -298,12 +310,17 @@ def load_portfolio():
     if inline_json:
         try:
             return json.loads(inline_json)
-        except Exception:
-            return None
-    if not os.path.exists(PORTFOLIO_FILE): return None
+        except Exception as e:
+            print(f" [!] PORTFOLIO_JSON secret is not valid JSON: {e}")
+            raise PortfolioLoadError(f"PORTFOLIO_JSON secret is not valid JSON: {e}") from e
+    if not os.path.exists(PORTFOLIO_FILE):
+        return None
     try:
-        with open(PORTFOLIO_FILE, "r") as f: return json.load(f)
-    except: return None
+        with open(PORTFOLIO_FILE, "r") as f:
+            return json.load(f)
+    except Exception as e:
+        print(f" [!] {PORTFOLIO_FILE} exists but isn't valid JSON: {e}")
+        raise PortfolioLoadError(f"{PORTFOLIO_FILE} exists but isn't valid JSON: {e}") from e
 
 def get_macro_expiration(expirations):
     """Prefers the standard monthly expiration (3rd Friday) inside the 30-75 day window,
@@ -1129,7 +1146,10 @@ def get_yfinance_expirations(symbol):
         return []
 
 def track_live_portfolio():
-    portfolio = load_portfolio()
+    try:
+        portfolio = load_portfolio()
+    except PortfolioLoadError as e:
+        return f"\n[!] {e}"
     if not portfolio: return f"\n[!] Configuration file '{PORTFOLIO_FILE}' not found or is empty."
     headers = {}  # no-op, kept only because get_tradier_quote/get_tradier_chain still take it positionally
     report = "\n" + "═"*60 + "\n          LIVE OPTIONS PORTFOLIO RISK TRACKER\n" + "═"*60 + "\n"
@@ -1188,7 +1208,10 @@ def get_portfolio_status():
     """Structured version of the portfolio data (same Tradier calls as track_live_portfolio,
     kept separate so that function stays untouched and proven-working). Returns a list of
     position dicts, each either containing full computed stats or an 'error' key."""
-    portfolio = load_portfolio()
+    try:
+        portfolio = load_portfolio()
+    except PortfolioLoadError as e:
+        return {"error": str(e)}
     if not portfolio:
         return {"error": f"Configuration file '{PORTFOLIO_FILE}' not found or is empty."}
     headers = {}  # no-op, kept only because get_tradier_quote/get_tradier_chain still take it positionally

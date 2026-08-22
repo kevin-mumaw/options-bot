@@ -112,9 +112,11 @@ def grade_log(log_file=LOG_FILE):
 
     today = datetime.now()
     graded_count = 0
+    error_count = 0
+    not_gradable_count = 0
 
     for row in rows:
-        if row.get("graded") == "yes":
+        if row.get("graded") in ("yes", "error", "not_gradable"):
             continue
         try:
             exp_date = datetime.strptime(row["expiration"], "%Y-%m-%d")
@@ -124,17 +126,62 @@ def grade_log(log_file=LOG_FILE):
             continue  # not expired yet, nothing to grade
 
         ticker = row["ticker"]
+
+        # Calendar spreads can never be graded from a stock closing price alone --
+        # their payoff depends on a historical option price at an interim date.
+        if row["type"] == "Calendar Spread":
+            row["graded"] = "not_gradable"
+            not_gradable_count += 1
+            continue
+
         spot_at_exp = get_closing_price_near(ticker, row["expiration"])
         if spot_at_exp is None:
             print(f" [!] {ticker}: couldn't get a closing price near {row['expiration']}, skipping")
             continue
 
-        net_cost = float(row["net_cost"])
-        if row["type"] == "Debit Vertical":
-            option_type = (row.get("option_type") or "call").strip().lower()  # old rows default to call
-            if option_type == "put":
-                payoff = put_vertical_payoff(spot_at_exp, float(row["long_strike"]), float(row["short_strike"]))
+        # Some rows logged between 2026-07-10 and 2026-07-27 were written with missing/
+        # corrupted fields (net_cost blank, etc.) from a bug in that window's logging
+        # code -- see TODO.md's 2026-07-28/29 session log. Don't let one bad row crash
+        # the whole run and block every good row after it; mark it and move on.
+        try:
+            net_cost = float(row["net_cost"])
+            if row["type"] == "Debit Vertical":
+                option_type = (row.get("option_type") or "call").strip().lower()  # old rows default to call
+                if option_type == "put":
+                    payoff = put_vertical_payoff(spot_at_exp, float(row["long_strike"]), float(row["short_strike"]))
+                else:
+                    payoff = call_vertical_payoff(spot_at_exp, float(row["long_strike"]), float(row["short_strike"]))
+            elif row["type"] == "Butterfly Pin":
+                payoff = butterfly_payoff(spot_at_exp, float(row["low_strike"]), float(row["mid_strike"]), float(row["high_strike"]))
+            elif row["type"] == "Long Straddle":
+                payoff = straddle_payoff(spot_at_exp, float(row["strike"]))
+            elif row["type"] == "Long Strangle":
+                payoff = strangle_payoff(spot_at_exp, float(row["call_strike"]), float(row["put_strike"]))
+            elif row["type"] == "Long Call":
+                payoff = long_call_payoff(spot_at_exp, float(row["strike"]))
+            elif row["type"] == "Long Put":
+                payoff = long_put_payoff(spot_at_exp, float(row["strike"]))
+            elif row["type"] == "Credit Put Spread":
+                value_owed = credit_put_spread_value_owed(spot_at_exp, float(row["short_strike"]), float(row["long_strike"]))
+                payoff = net_cost - value_owed
+            elif row["type"] == "Credit Call Spread":
+                value_owed = credit_call_spread_value_owed(spot_at_exp, float(row["short_strike"]), float(row["long_strike"]))
+                payoff = net_cost - value_owed
+            elif row["type"] == "Iron Condor":
+                value_owed = iron_condor_value_owed(
+                    spot_at_exp, float(row["put_strike"]), float(row["put_long_strike"]),
+                    float(row["call_strike"]), float(row["call_long_strike"])
+                )
+                payoff = net_cost - value_owed
             else:
+    continue
+except (ValueError, KeyError, TypeError) as e:
+    print(f" [!] {ticker} {row['type']} (logged {row.get('run_date', '?')}, exp {row['expiration']}): "
+          f"missing/corrupted field, can't grade -- marking as error ({e})")
+    row["graded"] = "error"
+    error_count += 1
+    continue
+
                 payoff = call_vertical_payoff(spot_at_exp, float(row["long_strike"]), float(row["short_strike"]))
         elif row["type"] == "Butterfly Pin":
             payoff = butterfly_payoff(spot_at_exp, float(row["low_strike"]), float(row["mid_strike"]), float(row["high_strike"]))
@@ -163,6 +210,14 @@ def grade_log(log_file=LOG_FILE):
             graded_count += 1
             continue
         else:
+=======
+                continue
+        except (ValueError, KeyError, TypeError) as e:
+            print(f" [!] {ticker} {row['type']} (logged {row.get('run_date', '?')}, exp {row['expiration']}): "
+                  f"missing/corrupted field, can't grade -- marking as error ({e})")
+            row["graded"] = "error"
+            error_count += 1
+>>>>>>> 2b0e3b2 (Harden grade_backtest.py and load_portfolio() against corrupted data)
             continue
 
         if row["type"] in ("Credit Put Spread", "Credit Call Spread", "Iron Condor"):
@@ -176,13 +231,19 @@ def grade_log(log_file=LOG_FILE):
         row["graded"] = "yes"
         graded_count += 1
 
-    if graded_count:
+    if graded_count or error_count or not_gradable_count:
         with open(log_file, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(rows)
 
     print(f"\nGraded {graded_count} newly-expired setups this run.")
+    if not_gradable_count:
+        print(f"Marked {not_gradable_count} expired calendar spread(s) as not_gradable (no free data to grade them).")
+    if error_count:
+        print(f"Marked {error_count} expired row(s) as error -- corrupted/missing data from the logging bug active "
+              f"2026-07-10 through 2026-07-27 (see TODO.md). These are now skipped permanently and won't be "
+              f"retried or block future runs.")
     print_calibration_report(rows)
 
 

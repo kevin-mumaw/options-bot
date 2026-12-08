@@ -44,10 +44,10 @@ div[data-testid="stCodeBlock"] pre {
 </style>
 """, unsafe_allow_html=True)
 
-tab_screener, tab_portfolio = st.tabs(["🔍 Screener", "💼 Portfolio"])
+tab_screener, tab_portfolio = st.tabs(["🔍 Paper Screener", "💼 Legacy Portfolio"])
 
 with tab_screener:
-    st.caption(f"Universe: {len(bot.UNIVERSE)} candidate tickers, filtered for liquidity, then scanned for positive-EV setups.")
+    st.caption(f"PAPER ONLY: {len(bot.PAPER_UNIVERSE)}-ticker core universe, debit verticals only. No orders can be placed.")
     if st.button("Run Screener", type="primary", use_container_width=True):
         status_box = st.empty()
         log_lines = []
@@ -85,7 +85,7 @@ with tab_screener:
             if not any_shown:
                 st.info("No positive-expected-value setups identified across the universe today. That's a legitimate result, not an error -- it means nothing in today's liquid universe cleared the bar once probability of profit is factored in.")
 
-        st.caption("EV estimates use a simplified Black-Scholes probability model. Not a guarantee -- verify in your broker before trading.")
+        st.caption("PAPER ONLY. EV integrates the actual expiration payoff under the model distribution; probability is risk-neutral. Negative EV means no model edge after crossing the spread.")
 
 with tab_portfolio:
     st.caption("Reads live positions from the PORTFOLIO_JSON secret. To update it, log a trade with log_trade.py on your desktop, then update the secret in this app's settings.")

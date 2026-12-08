@@ -1,6 +1,9 @@
-﻿import yfinance as yf
+import argparse
+try:
+    import yfinance as yf
+except ImportError:  # allow --help/tests without market-data dependency installed
+    yf = None
 import pandas as pd
-import requests
 import json
 import os
 import math
@@ -13,15 +16,11 @@ logging.getLogger("yfinance").setLevel(logging.CRITICAL)  # ETFs have no earning
 import time
 import threading
 import csv
-import base64
-import io
 from datetime import datetime, timedelta
+from statistics import NormalDist
+from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
-from dotenv import load_dotenv
-
-# Automatically finds your .env file and loads your keys into local memory
-load_dotenv()
 
 PORTFOLIO_FILE = "portfolio.json"
 # Live market data (quotes, expirations, option chains) comes from yfinance -- free,
@@ -148,10 +147,43 @@ UNIVERSE = [
     "XLP", "XLRE", "XLU", "XLV", "XLY", "XOM", "XOP",
 ]
 
+# Clean paper-only revival defaults. The full legacy UNIVERSE above is retained for
+# reference/experiments, but the default scan uses this trimmed liquid core and only
+# debit verticals. Other strategy code remains available for tests/future review and
+# is explicitly experimental until separately enabled after paper calibration.
+PAPER_ONLY = True
+PAPER_UNIVERSE = [
+    "SPY", "QQQ", "IWM", "DIA", "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL",
+    "AVGO", "AMD", "NFLX", "TSLA", "JPM", "BAC", "XOM", "CVX", "UNH", "LLY",
+    "COST", "WMT", "HD", "PG", "MA", "V", "ORCL", "CRM", "ADBE", "QCOM",
+    "TXN", "AMGN", "IBM", "GE", "CAT", "BA", "DIS", "NKE", "SBUX", "PYPL",
+    "UBER", "PLTR", "COIN",
+]
+ENABLED_PAPER_STRATEGIES = {"Debit Vertical"}
+EXPERIMENTAL_STRATEGIES = {
+    "Long Call", "Long Put", "Credit Put Spread", "Credit Call Spread",
+    "Long Straddle", "Long Strangle", "Iron Condor", "Butterfly Pin",
+    "Calendar Spread",
+}
+MARKET_TZ = ZoneInfo("America/New_York")
+
 MIN_AVG_VOLUME = 1_000_000   # avg daily shares traded -- proxy for tight bid/ask spreads
 MIN_PRICE = 10.0             # skip penny-priced noise
 
-BACKTEST_LOG_FILE = "backtest_log.csv"
+LEGACY_BACKTEST_LOG_FILE = "backtest_log.csv"  # archived/corrupted; never appended to
+BACKTEST_LOG_FILE = LEGACY_BACKTEST_LOG_FILE
+PAPER_LOG_FILE = "paper_log.csv"
+PAPER_LOG_SCHEMA_VERSION = "1"
+PAPER_LOG_COLUMNS = [
+    "schema_version", "paper_only", "run_date", "data_as_of", "spot_date", "data_stale",
+    "ticker", "type", "option_type", "direction", "expiration", "near_expiration", "spot_at_scan",
+    "long_strike", "short_strike", "low_strike", "mid_strike", "high_strike",
+    "strike", "call_strike", "put_strike", "call_long_strike", "put_long_strike",
+    "net_cost", "max_profit", "prob_profit", "ev", "model_iv", "iv_rv_ratio",
+    "earnings_in_window", "jump_adjusted",
+    "graded", "actual_spot_at_exp", "actual_payoff", "actual_pnl", "win"
+]
+# Retained only so legacy migration/inspection code has the old schema name available.
 BACKTEST_LOG_COLUMNS = [
     "run_date", "ticker", "type", "option_type", "direction", "expiration", "near_expiration", "spot_at_scan",
     "long_strike", "short_strike", "low_strike", "mid_strike", "high_strike",
@@ -159,93 +191,76 @@ BACKTEST_LOG_COLUMNS = [
     "net_cost", "max_profit", "prob_profit", "ev", "iv_rv_ratio", "earnings_in_window", "jump_adjusted",
     "graded", "actual_spot_at_exp", "actual_payoff", "actual_pnl", "win"
 ]
-
-def log_setups_to_csv(setups, log_file=BACKTEST_LOG_FILE):
-    """Appends every candidate setup found (not just the top 3 shown to the user) to a CSV,
-    so we can later check what actually happened at expiration and see whether this
-    tool's probability/EV estimates are calibrated to reality. Ungraded fields are left
-    blank until grade_backtest.py fills them in after expiration passes."""
-    run_date = datetime.now().strftime("%Y-%m-%d")
-    file_exists = os.path.exists(log_file)
-    try:
-        with open(log_file, "a", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=BACKTEST_LOG_COLUMNS)
-            if not file_exists:
-                writer.writeheader()
-            for s in setups:
-                row = {col: s.get(col, "") for col in BACKTEST_LOG_COLUMNS}
-                row["run_date"] = run_date
-                row["graded"] = "no"
-                writer.writerow(row)
-    except Exception as e:
-        print(f" [!] Couldn't write to {log_file}: {e}")
+PAPER_LOG_DEDUPE_FIELDS = [
+    "ticker", "type", "option_type", "direction", "expiration", "near_expiration",
+    "long_strike", "short_strike", "low_strike", "mid_strike", "high_strike",
+    "strike", "call_strike", "put_strike", "call_long_strike", "put_long_strike",
+]
 
 
-def log_setups_to_github(setups, repo, token, branch="main", path=BACKTEST_LOG_FILE):
-    """Appends setups directly to backtest_log.csv in the GitHub repo via the Contents API.
-    Used when running somewhere with no persistent local disk (Streamlit Cloud), so
-    mobile-triggered screener runs still end up in the same history as desktop runs
-    instead of vanishing on the next redeploy."""
-    headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github+json"}
-    api_url = f"https://api.github.com/repos/{repo}/contents/{path}"
-    run_date = datetime.now().strftime("%Y-%m-%d")
+def _paper_log_key(row):
+    """Stable first-seen dedupe key; numeric strikes compare by value, not formatting."""
+    key = []
+    for field in PAPER_LOG_DEDUPE_FIELDS:
+        value = row.get(field, "")
+        try:
+            value = f"{float(value):.4f}" if value not in ("", None) else ""
+        except (TypeError, ValueError):
+            value = str(value).strip()
+        key.append(value)
+    return tuple(key)
 
-    try:
-        res = requests.get(api_url, headers=headers, params={"ref": branch}, timeout=15)
-        if res.status_code == 200:
-            data = res.json()
-            sha = data["sha"]
-            existing_content = base64.b64decode(data["content"]).decode("utf-8")
-        elif res.status_code == 404:
-            sha = None
-            existing_content = ",".join(BACKTEST_LOG_COLUMNS) + "\n"
-        else:
-            print(f" [!] GitHub fetch failed ({res.status_code}): {res.text[:200]}")
-            return
-    except Exception as e:
-        print(f" [!] GitHub fetch error: {e}")
-        return
 
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=BACKTEST_LOG_COLUMNS)
-    for s in setups:
-        row = {col: s.get(col, "") for col in BACKTEST_LOG_COLUMNS}
+def log_setups_to_csv(setups, log_file=PAPER_LOG_FILE):
+    """Append paper candidates to the fresh paper log.
+
+    Safety rules learned from the corrupted legacy log:
+    - an existing non-empty file must have the exact current header, otherwise this
+      raises ValueError and writes nothing;
+    - setups are deduped first-seen by ticker/type/direction/expiration/strikes,
+      both against the existing file and within the incoming batch;
+    - no GitHub-token sync and no broker/order path exists here.
+    Returns the number of new rows written.
+    """
+    run_date = datetime.now(MARKET_TZ).strftime("%Y-%m-%d")
+    existing_rows = []
+    file_exists = os.path.exists(log_file) and os.path.getsize(log_file) > 0
+    if file_exists:
+        with open(log_file, newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames != PAPER_LOG_COLUMNS:
+                raise ValueError(
+                    f"Refusing to append to {log_file}: header does not match "
+                    f"paper log schema v{PAPER_LOG_SCHEMA_VERSION}. "
+                    "Archive/rename that file or start a new paper log."
+                )
+            existing_rows = list(reader)
+
+    seen = {_paper_log_key(row) for row in existing_rows}
+    new_rows = []
+    for setup in setups:
+        row = {col: setup.get(col, "") for col in PAPER_LOG_COLUMNS}
+        row["schema_version"] = PAPER_LOG_SCHEMA_VERSION
+        row["paper_only"] = "yes"
         row["run_date"] = run_date
         row["graded"] = "no"
-        writer.writerow(row)
+        key = _paper_log_key(row)
+        if key in seen:
+            continue
+        seen.add(key)
+        new_rows.append(row)
 
-    updated_content = existing_content
-    if not updated_content.endswith("\n"):
-        updated_content += "\n"
-    updated_content += buf.getvalue()
-
-    commit_payload = {
-        "message": f"Log {len(setups)} candidate setups from mobile screener run ({run_date})",
-        "content": base64.b64encode(updated_content.encode("utf-8")).decode("utf-8"),
-        "branch": branch,
-    }
-    if sha:
-        commit_payload["sha"] = sha
-
-    try:
-        put_res = requests.put(api_url, headers=headers, json=commit_payload, timeout=15)
-        if put_res.status_code not in (200, 201):
-            print(f" [!] GitHub commit failed ({put_res.status_code}): {put_res.text[:200]}")
-    except Exception as e:
-        print(f" [!] GitHub commit error: {e}")
+    with open(log_file, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=PAPER_LOG_COLUMNS)
+        if not file_exists:
+            writer.writeheader()
+        writer.writerows(new_rows)
+    return len(new_rows)
 
 
-def log_setups(setups):
-    """Logs candidate setups to the backtest history -- straight to GitHub if a
-    GITHUB_TOKEN/GITHUB_REPO secret is present (Streamlit Cloud, no persistent local
-    disk), otherwise to the local CSV file (desktop CLI)."""
-    github_token = os.getenv("GITHUB_TOKEN")
-    github_repo = os.getenv("GITHUB_REPO")
-    if github_token and github_repo:
-        branch = os.getenv("GITHUB_BRANCH", "main")
-        log_setups_to_github(setups, github_repo, github_token, branch=branch)
-    else:
-        log_setups_to_csv(setups)
+def log_setups(setups, log_file=PAPER_LOG_FILE):
+    """Log paper candidates locally. Desktop-first by design; no token sync."""
+    return log_setups_to_csv(setups, log_file=log_file)
 
 
 def filter_liquid_universe(tickers, progress=print):
@@ -338,33 +353,36 @@ def get_near_term_expiration(expirations, back_date_str):
     return candidates[0][0]  # earliest suitable near-term date
 
 def filter_contract_liquidity(df, min_open_interest=500, max_spread_pct=0.15):
-    """Drops contracts that fail EITHER liquidity check: open interest under
-    `min_open_interest`, OR a bid/ask spread wider than `max_spread_pct` of the mid
-    price. OI alone isn't sufficient -- a strike can carry decent open interest from past
-    activity while still showing a stale, wide quote today if it simply hasn't traded.
-    15% is a reasonably generous cap: tight enough to catch genuinely bad quotes (the
-    kind that showed up on PEP's deep OTM/ITM strikes in the Tradier/Schwab comparison),
-    loose enough not to kill legitimate but less-active near-the-money candidates that
-    are core to this bot's cheap-IV strategy. Contracts with bid or ask of exactly 0
-    (no market at all) are dropped regardless of OI."""
-    if df.empty: return df
-    if 'openInterest' not in df.columns or 'bid' not in df.columns or 'ask' not in df.columns:
-        return pd.DataFrame()
+    """Drop contracts failing liquidity, quote-sanity, or IV-availability checks.
+
+    Missing/placeholder IV is rejected, never replaced with a fabricated default.
+    Crossed quotes (ask < bid) are also rejected as stale/bad data.
+    """
+    if df.empty:
+        return df
+    required = {'openInterest', 'bid', 'ask', 'impliedVolatility'}
+    if not required.issubset(df.columns):
+        return pd.DataFrame(columns=df.columns)
     df = df.copy()
-    df['openInterest'] = df['openInterest'].fillna(0)
-    df['bid'] = df['bid'].fillna(0)
-    df['ask'] = df['ask'].fillna(0)
-    has_market = (df['bid'] > 0) & (df['ask'] > 0)
+    for col in required:
+        df[col] = pd.to_numeric(df[col], errors='coerce')
     mid = (df['bid'] + df['ask']) / 2
     spread_pct = (df['ask'] - df['bid']) / mid.replace(0, pd.NA)
-    passes_oi = df['openInterest'] >= min_open_interest
-    passes_spread = spread_pct <= max_spread_pct
-    return df[has_market & passes_oi & passes_spread].copy()
+    valid = (
+        (df['bid'] > 0) & (df['ask'] >= df['bid']) &
+        (df['openInterest'] >= min_open_interest) &
+        (spread_pct <= max_spread_pct) &
+        (df['impliedVolatility'] > 0.01)
+    )
+    return df[valid].copy()
 
 def check_volatility_environment(atm_calls):
-    if atm_calls.empty: return False
-    avg_iv = atm_calls['impliedVolatility'].mean() if 'impliedVolatility' in atm_calls.columns else 0
-    return avg_iv >= 0.20
+    """Require usable ATM IV data. No hard 20% IV gate: that biased the old scan
+    toward high-IV names and blocked liquid low-vol underlyings without disclosure."""
+    if atm_calls.empty or 'impliedVolatility' not in atm_calls.columns:
+        return False
+    iv = pd.to_numeric(atm_calls['impliedVolatility'], errors='coerce').dropna()
+    return bool((iv > 0.01).any())
 
 def prob_finish_above(spot, strike, iv, days_to_exp, div_yield=0.0):
     """Risk-neutral probability the stock finishes above `strike` at expiration, assuming
@@ -429,6 +447,93 @@ def bs_delta(spot, strike, iv, days_to_exp, option_type, div_yield=0.0):
         return disc * Nd1
     else:
         return disc * (Nd1 - 1)
+
+def _as_market_time(now=None):
+    """Return an aware datetime in America/New_York."""
+    if now is None:
+        return datetime.now(MARKET_TZ)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=MARKET_TZ)
+    return now.astimezone(MARKET_TZ)
+
+
+def market_status(now=None):
+    """Regular-session clock guard (Mon-Fri 09:30-16:00 ET).
+
+    This intentionally does not embed a holiday calendar. On a holiday during
+    regular hours, the spot-bar staleness check in scan_single_ticker rejects the
+    prior trading day's bar unless stale data was explicitly allowed.
+    """
+    current = _as_market_time(now)
+    minutes = current.hour * 60 + current.minute
+    is_open = current.weekday() < 5 and (9 * 60 + 30) <= minutes < (16 * 60)
+    reason = "regular session open" if is_open else "outside regular session (Mon-Fri 09:30-16:00 ET)"
+    return is_open, reason
+
+
+def spot_bar_is_stale(spot_date, now=None):
+    """True when the latest daily spot bar is not from the current ET date."""
+    if not spot_date:
+        return True
+    try:
+        bar_date = datetime.strptime(str(spot_date)[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return True
+    return bar_date < _as_market_time(now).date()
+
+
+def expected_terminal_payoff(legs, spot, model_iv, days_to_exp, div_yield=0.0):
+    """Expected expiration payoff per share under the model distribution.
+
+    legs are (quantity, option_type, strike), quantity signed (+ long, - short).
+    For European-style terminal payoff, integrating each leg over the lognormal
+    distribution is exactly its Black-Scholes value at model_iv. This replaces the
+    old binary prob*max_profit - (1-prob)*max_loss approximation.
+    """
+    total = 0.0
+    for quantity, option_type, strike in legs:
+        if option_type == "call":
+            total += quantity * bs_call_price(spot, strike, model_iv, days_to_exp, div_yield)
+        elif option_type == "put":
+            total += quantity * bs_put_price(spot, strike, model_iv, days_to_exp, div_yield)
+        else:
+            raise ValueError(f"Unknown option_type: {option_type!r}")
+    return total
+
+
+def expected_value(legs, entry_cost, spot, model_iv, days_to_exp, div_yield=0.0, fees=0.0):
+    """Model EV per share: expected terminal payoff minus signed entry cost.
+
+    entry_cost is positive for a debit and negative for a credit. Entry quotes in
+    the scanner already cross the spread (buy ask / sell bid), so at fair model
+    prices EV is approximately the negative spread cost, not phantom edge.
+    """
+    return expected_terminal_payoff(legs, spot, model_iv, days_to_exp, div_yield) - entry_cost - fees
+
+
+def expected_calendar_ev(spot, strike, near_iv, back_iv, near_days, remaining_days,
+                         entry_cost, div_yield=0.0, grid_points=801):
+    """EV of a long call calendar by integrating value at near expiration.
+
+    The near-expiration stock price is integrated over the lognormal distribution
+    implied by near_iv; the surviving far leg is repriced with back_iv. This is a
+    model estimate, still experimental and disabled in the paper phase.
+    """
+    if spot <= 0 or strike <= 0 or near_iv <= 0 or back_iv <= 0 or near_days <= 0 or remaining_days <= 0:
+        raise ValueError("Calendar EV requires positive spot/strike/IV and positive tenors")
+    T = near_days / 365.0
+    mu = math.log(spot) + (-div_yield - 0.5 * near_iv * near_iv) * T
+    sigma = near_iv * math.sqrt(T)
+    normal = NormalDist()
+    total = 0.0
+    for i in range(grid_points):
+        z = normal.inv_cdf((i + 0.5) / grid_points)
+        terminal_spot = math.exp(mu + sigma * z)
+        value = (bs_call_price(terminal_spot, strike, back_iv, remaining_days, div_yield)
+                 - max(0.0, terminal_spot - strike))
+        total += value
+    return (total / grid_points) - entry_cost
+
 
 def estimate_spread_haircut(net_cost, *legs):
     """Estimates round-trip bid/ask friction as a fraction of net cost, from each leg's
@@ -886,13 +991,10 @@ def get_tradier_chain(symbol, expiration, headers=None):
             # yfinance returns a near-zero placeholder (commonly ~0.00001) instead of a
             # real IV for contracts it couldn't back out a fresh value for -- still
             # technically truthy/nonzero, so it silently slips past every downstream
-            # `iv or 0.35`-style fallback that was written expecting missing IV to show up
-            # as 0/None. Fed into Black-Scholes as-is, a near-zero IV collapses the option
-            # to pure intrinsic value with an almost-vertical kink at the strike, which
-            # broke exit_price_for_target's bisection search on real scans (produced
-            # nonsense exit/stop prices like $163 on a $505/$510 vertical -- confirmed
-            # 2026-08-19). Treat anything below 1% as "no real IV available" so it falls
-            # through to the same 0.35 default every other missing-data path already uses.
+            # Missing IV can appear as 0/None or a near-zero placeholder. Fed into
+            # Black-Scholes as-is, near-zero IV collapses the option to intrinsic value
+            # and breaks exit-price searches. Treat anything below 1% as unavailable;
+            # the scanner rejects those contracts instead of fabricating a default IV.
             if iv < 0.01:
                 iv = None
             delta = None
@@ -1258,19 +1360,31 @@ def generate_narrative(pos):
 
     return " ".join(lines)
 
-def scan_single_ticker(ticker):
+def scan_single_ticker(ticker, now=None, allow_stale_data=False):
     """Pulls option chains (yfinance), detects the ticker's regime (trend + IV
     richness), and dispatches to the strategy that regime calls for: bull call
     verticals in an uptrend, bear put verticals in a downtrend, butterflies when
     neutral."""
     setups = []
     headers = {}  # no-op, kept only because get_tradier_chain still takes it positionally
+    scan_now = _as_market_time(now)
+    is_open, _reason = market_status(scan_now)
+    if not is_open and not allow_stale_data:
+        return setups
 
     try:
-        # Spot price
+        # Spot price. Yahoo daily bars are timestamped by trading date; reject a
+        # prior-day bar during/after the session unless stale data is explicit.
         spot_hist = _yf_retry(lambda: yf.Ticker(ticker).history(period="5d"))
-        if spot_hist.empty: return setups
-        spot = spot_hist['Close'].iloc[-1]
+        if spot_hist.empty or 'Close' not in spot_hist or spot_hist['Close'].dropna().empty:
+            return setups
+        spot = float(spot_hist['Close'].dropna().iloc[-1])
+        spot_timestamp = spot_hist['Close'].dropna().index[-1]
+        spot_date = spot_timestamp.date().isoformat() if hasattr(spot_timestamp, 'date') else str(spot_timestamp)[:10]
+        data_stale = spot_bar_is_stale(spot_date, scan_now)
+        if data_stale and not allow_stale_data:
+            return setups
+        data_as_of = scan_now.isoformat(timespec='seconds')
 
         # 1. Get available expirations for this ticker, pick the one 30-75 days out
         expirations = get_yfinance_expirations(ticker)
@@ -1286,7 +1400,9 @@ def scan_single_ticker(ticker):
         calls_list, puts_list = [], []
         for opt in options:
             greeks = opt.get('greeks') or {}
-            iv = greeks.get('mid_iv') or greeks.get('smv_vol') or 0.35
+            iv = greeks.get('mid_iv') or greeks.get('smv_vol')
+            if iv is None or iv <= 0.01:
+                continue  # missing/placeholder IV: reject, never fabricate 35%
             row = {
                 'strike': opt.get('strike'), 'expiration': target_date,
                 'bid': opt.get('bid') or 0, 'ask': opt.get('ask') or 0,
@@ -1331,7 +1447,7 @@ def scan_single_ticker(ticker):
         if rd:
             divergence_tag = f" | \U0001F4C8 RSI {rd['direction'].upper()} DIVERGENCE: price {rd['prior_price']}->{rd['recent_price']} vs RSI {rd['prior_rsi']}->{rd['recent_rsi']} over {rd['days_apart']}d (conviction-raiser, not standalone)"
 
-        if trend == "bullish" and regime["iv_regime"] == "cheap" and not atm_calls.empty:
+        if trend == "bullish" and regime["iv_regime"] == "cheap" and "Long Call" in ENABLED_PAPER_STRATEGIES and not atm_calls.empty:
             # IV cheap -- the premium we'd sell to build a vertical isn't attractively
             # priced, so we give up the cost discount and just buy the call outright to
             # keep the uncapped upside instead.
@@ -1357,7 +1473,8 @@ def scan_single_ticker(ticker):
             em = expected_move(spot, regime["realized_vol"], days_to_exp)
             assumed_payoff = max(0.0, max(0.0, (spot + em) - strike) - cost)
             if 0.15 < cost <= 4.00 and assumed_payoff >= (cost * 2.0):
-                ev = prob_profit * assumed_payoff - (1 - prob_profit) * cost
+                model_iv = regime["realized_vol"]
+                ev = expected_value([(1, "call", strike)], cost, spot, model_iv, days_to_exp, div_yield)
                 target_value = cost + 0.8 * assumed_payoff
                 spread_haircut = estimate_spread_haircut(cost, leg_row)
                 target_value_for_exit = target_value / (1 - spread_haircut / 2)
@@ -1372,14 +1489,14 @@ def scan_single_ticker(ticker):
                 )
                 setups.append({
                     "ticker": ticker, "type": "Long Call", "option_type": "call", "direction": "bullish",
-                    "score": assumed_payoff / cost, "prob_profit": prob_profit, "ev": ev,
+                    "score": assumed_payoff / cost, "prob_profit": prob_profit, "ev": ev, "model_iv": model_iv,
                     "expiration": target_date, "spot_at_scan": spot, "strike": strike,
                     "net_cost": cost, "max_profit": assumed_payoff, "jump_adjusted": jump_adjusted,
                     "iv_rv_ratio": regime.get("iv_rv_ratio"), "earnings_in_window": regime.get("earnings_in_window"),
-                    "desc": f"[BULLISH/CHEAP IV] BUY ${strike} C (Cost: ${cost:.2f}) | Breakeven: ${breakeven:.2f} | Max Loss: ${cost:.2f} (100% of premium) | Target Profit @ ~1SD move: ${assumed_payoff:.2f} (NOTE: calls have theoretically unlimited upside -- this is a realistic target, not a hard cap) | Exit near ${exit_price:.2f}{exit_price_caveat(exit_price, spot)} to capture ~80% of target | Stop-Loss near ${stop_price:.2f} if stock drops that far (cuts the loss at {STOP_LOSS_PCT*100:.0f}% of premium rather than riding to zero){stop_loss_caveat()} | Exp: {target_date} | Est. Prob. of Profit: {prob_profit*100:.0f}%{' [jump-adjusted -- uses historical earnings-day moves, not IV]' if jump_adjusted else ''} | EV: ${ev:+.2f}{(' | ⚠ EARNINGS IN RV WINDOW' if regime.get('earnings_in_window') else '')}{divergence_tag}"
+                    "desc": f"[BULLISH/CHEAP IV] BUY ${strike} C (Cost: ${cost:.2f}) | Breakeven: ${breakeven:.2f} | Max Loss: ${cost:.2f} (100% of premium) | Target Profit @ ~1SD move: ${assumed_payoff:.2f} (NOTE: calls have theoretically unlimited upside -- this is a realistic target, not a hard cap) | Exit near ${exit_price:.2f}{exit_price_caveat(exit_price, spot)} to capture ~80% of target | Stop-Loss near ${stop_price:.2f} if stock drops that far (cuts the loss at {STOP_LOSS_PCT*100:.0f}% of premium rather than riding to zero){stop_loss_caveat()} | Exp: {target_date} | Risk-neutral prob. of profit: {prob_profit*100:.0f}%{' [jump-adjusted -- uses historical earnings-day moves, not IV]' if jump_adjusted else ''} | EV: ${ev:+.2f}{(' | ⚠ EARNINGS IN RV WINDOW' if regime.get('earnings_in_window') else '')}{divergence_tag}"
                 })
 
-        elif trend == "bullish" and regime["iv_regime"] == "rich" and not atm_puts.empty:
+        elif trend == "bullish" and regime["iv_regime"] == "rich" and "Credit Put Spread" in ENABLED_PAPER_STRATEGIES and not atm_puts.empty:
             short_leg = select_strike_by_delta(atm_puts)
             if short_leg is not None:
                 long_leg = next_strike_further_otm(atm_puts, short_leg['strike'], 'put')
@@ -1390,7 +1507,8 @@ def scan_single_ticker(ticker):
                     if net_credit > 0.15 and width > 0 and net_credit >= width / 3.0 and max_loss > 0:
                         breakeven = short_leg['strike'] - net_credit
                         prob_profit = prob_finish_above(spot, breakeven, short_leg['impliedVolatility'], days_to_exp, div_yield)
-                        ev = prob_profit * net_credit - (1 - prob_profit) * max_loss
+                        model_iv = (short_leg['impliedVolatility'] + long_leg['impliedVolatility']) / 2
+                        ev = expected_value([(-1, "put", short_leg['strike']), (1, "put", long_leg['strike'])], -net_credit, spot, model_iv, days_to_exp, div_yield)
 
                         def _bull_put_close_cost(S, _short=short_leg['strike'], _long=long_leg['strike'], _iv=short_leg['impliedVolatility'], _dte=days_to_exp, _dy=div_yield):
                             return bs_put_price(S, _short, _iv, _dte, _dy) - bs_put_price(S, _long, _iv, _dte, _dy)
@@ -1404,11 +1522,11 @@ def scan_single_ticker(ticker):
 
                         setups.append({
                             "ticker": ticker, "type": "Credit Put Spread", "option_type": "put", "direction": "bullish",
-                            "score": net_credit / max_loss if max_loss > 0 else 0, "prob_profit": prob_profit, "ev": ev,
+                            "score": net_credit / max_loss if max_loss > 0 else 0, "prob_profit": prob_profit, "ev": ev, "model_iv": model_iv,
                             "expiration": target_date, "spot_at_scan": spot,
                             "long_strike": long_leg['strike'], "short_strike": short_leg['strike'],
                             "net_cost": net_credit, "max_profit": net_credit,
-                            "desc": f"[BULLISH/RICH IV] SELL ${short_leg['strike']} P / BUY ${long_leg['strike']} P (Credit: ${net_credit:.2f}) | Breakeven: ${breakeven:.2f} | Max Profit: ${net_credit:.2f} (capped, kept if stock stays >= ${short_leg['strike']:.2f} at exp) | Max Loss: ${max_loss:.2f} (capped) | Take-Profit: buy back near ${take_profit_price:.2f}{exit_price_caveat(take_profit_price, spot)} to lock in ~{CREDIT_SPREAD_TAKE_PROFIT_PCT*100:.0f}% of max credit | Stop-Loss: buy back near ${stop_price:.2f} if stock drops that far (cuts loss at {CREDIT_SPREAD_STOP_LOSS_MULTIPLE:.0f}x credit received){stop_loss_caveat()} | Short Delta: {abs(short_leg.get('delta') or 0):.2f} | Exp: {target_date} | Est. Prob. of Profit: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{divergence_tag}"
+                            "desc": f"[BULLISH/RICH IV] SELL ${short_leg['strike']} P / BUY ${long_leg['strike']} P (Credit: ${net_credit:.2f}) | Breakeven: ${breakeven:.2f} | Max Profit: ${net_credit:.2f} (capped, kept if stock stays >= ${short_leg['strike']:.2f} at exp) | Max Loss: ${max_loss:.2f} (capped) | Take-Profit: buy back near ${take_profit_price:.2f}{exit_price_caveat(take_profit_price, spot)} to lock in ~{CREDIT_SPREAD_TAKE_PROFIT_PCT*100:.0f}% of max credit | Stop-Loss: buy back near ${stop_price:.2f} if stock drops that far (cuts loss at {CREDIT_SPREAD_STOP_LOSS_MULTIPLE:.0f}x credit received){stop_loss_caveat()} | Short Delta: {abs(short_leg.get('delta') or 0):.2f} | Exp: {target_date} | Risk-neutral prob. of profit: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{divergence_tag}"
                         })
 
         elif trend == "bullish" and len(atm_calls) >= 2:
@@ -1427,7 +1545,8 @@ def scan_single_ticker(ticker):
                     # strikes routinely trade at meaningfully different IV than each other
                     # (skew), and averaging them washes that out right where it matters most.
                     prob_profit = prob_finish_above(spot, breakeven, long_leg['impliedVolatility'], days_to_exp, div_yield)
-                    ev = prob_profit * max_profit - (1 - prob_profit) * net_debit
+                    model_iv = avg_iv
+                    ev = expected_value([(1, "call", long_leg['strike']), (-1, "call", short_leg['strike'])], net_debit, spot, model_iv, days_to_exp, div_yield)
                     target_value = net_debit + 0.8 * max_profit
                     spread_haircut = estimate_spread_haircut(net_debit, long_leg, short_leg)
                     target_value_for_exit = clamped_target_for_exit(target_value, spread_haircut, net_debit + max_profit)
@@ -1446,14 +1565,14 @@ def scan_single_ticker(ticker):
                     )
                     setups.append({
                         "ticker": ticker, "type": "Debit Vertical", "option_type": "call", "direction": "bullish",
-                        "score": max_profit / net_debit, "prob_profit": prob_profit, "ev": ev,
+                        "score": max_profit / net_debit, "prob_profit": prob_profit, "ev": ev, "model_iv": model_iv,
                         "expiration": target_date, "spot_at_scan": spot,
                         "long_strike": long_leg['strike'], "short_strike": short_leg['strike'],
                         "net_cost": net_debit, "max_profit": max_profit,
-                        "desc": f"[BULLISH] BUY ${long_leg['strike']} C / SELL ${short_leg['strike']} C (Cost: ${net_debit:.2f}) | Breakeven: ${breakeven:.2f} | Max Loss: ${net_debit:.2f} (capped) | Max Gain: ${max_profit:.2f} (capped, hit if stock >= ${short_leg['strike']:.2f} at exp) | Exit near ${exit_price:.2f}{exit_price_caveat(exit_price, spot)} to capture ~80% of max gain | Stop-Loss near ${stop_price:.2f} if stock drops that far (cuts the loss at {STOP_LOSS_PCT*100:.0f}% of premium rather than riding to zero){stop_loss_caveat()} | Exp: {target_date} | Est. Prob. of Profit: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{divergence_tag}"
+                        "desc": f"[BULLISH] BUY ${long_leg['strike']} C / SELL ${short_leg['strike']} C (Cost: ${net_debit:.2f}) | Breakeven: ${breakeven:.2f} | Max Loss: ${net_debit:.2f} (capped) | Max Gain: ${max_profit:.2f} (capped, hit if stock >= ${short_leg['strike']:.2f} at exp) | Exit near ${exit_price:.2f}{exit_price_caveat(exit_price, spot)} to capture ~80% of max gain | Stop-Loss near ${stop_price:.2f} if stock drops that far (cuts the loss at {STOP_LOSS_PCT*100:.0f}% of premium rather than riding to zero){stop_loss_caveat()} | Exp: {target_date} | Risk-neutral prob. of profit: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{divergence_tag}"
                     })
 
-        elif trend == "bearish" and regime["iv_regime"] == "cheap" and not atm_puts.empty:
+        elif trend == "bearish" and regime["iv_regime"] == "cheap" and "Long Put" in ENABLED_PAPER_STRATEGIES and not atm_puts.empty:
             leg_row = atm_puts.iloc[(atm_puts['strike'] - spot).abs().argsort().iloc[0]].to_dict()
             strike = leg_row['strike']
             cost = leg_row['ask']
@@ -1476,7 +1595,8 @@ def scan_single_ticker(ticker):
             em = expected_move(spot, regime["realized_vol"], days_to_exp)
             assumed_payoff = max(0.0, max(0.0, strike - (spot - em)) - cost)
             if 0.15 < cost <= 4.00 and assumed_payoff >= (cost * 2.0):
-                ev = prob_profit * assumed_payoff - (1 - prob_profit) * cost
+                model_iv = regime["realized_vol"]
+                ev = expected_value([(1, "put", strike)], cost, spot, model_iv, days_to_exp, div_yield)
                 true_max_profit = strike - cost  # if the stock went to literally $0 -- not realistic, but the actual hard cap
                 target_value = cost + 0.8 * assumed_payoff
                 spread_haircut = estimate_spread_haircut(cost, leg_row)
@@ -1492,14 +1612,14 @@ def scan_single_ticker(ticker):
                 )
                 setups.append({
                     "ticker": ticker, "type": "Long Put", "option_type": "put", "direction": "bearish",
-                    "score": assumed_payoff / cost, "prob_profit": prob_profit, "ev": ev,
+                    "score": assumed_payoff / cost, "prob_profit": prob_profit, "ev": ev, "model_iv": model_iv,
                     "expiration": target_date, "spot_at_scan": spot, "strike": strike,
                     "net_cost": cost, "max_profit": assumed_payoff, "jump_adjusted": jump_adjusted,
                     "iv_rv_ratio": regime.get("iv_rv_ratio"), "earnings_in_window": regime.get("earnings_in_window"),
-                    "desc": f"[BEARISH/CHEAP IV] BUY ${strike} P (Cost: ${cost:.2f}) | Breakeven: ${breakeven:.2f} | Max Loss: ${cost:.2f} (100% of premium) | Max Theoretical Profit: ${true_max_profit:.2f} (only if stock->$0 -- unrealistic) | Realistic Target Profit @ ~1SD move: ${assumed_payoff:.2f} | Exit near ${exit_price:.2f}{exit_price_caveat(exit_price, spot)} to capture ~80% of target | Stop-Loss near ${stop_price:.2f} if stock rises that far (cuts the loss at {STOP_LOSS_PCT*100:.0f}% of premium rather than riding to zero){stop_loss_caveat()} | Exp: {target_date} | Est. Prob. of Profit: {prob_profit*100:.0f}%{' [jump-adjusted -- uses historical earnings-day moves, not IV]' if jump_adjusted else ''} | EV: ${ev:+.2f}{(' | ⚠ EARNINGS IN RV WINDOW' if regime.get('earnings_in_window') else '')}{divergence_tag}"
+                    "desc": f"[BEARISH/CHEAP IV] BUY ${strike} P (Cost: ${cost:.2f}) | Breakeven: ${breakeven:.2f} | Max Loss: ${cost:.2f} (100% of premium) | Max Theoretical Profit: ${true_max_profit:.2f} (only if stock->$0 -- unrealistic) | Realistic Target Profit @ ~1SD move: ${assumed_payoff:.2f} | Exit near ${exit_price:.2f}{exit_price_caveat(exit_price, spot)} to capture ~80% of target | Stop-Loss near ${stop_price:.2f} if stock rises that far (cuts the loss at {STOP_LOSS_PCT*100:.0f}% of premium rather than riding to zero){stop_loss_caveat()} | Exp: {target_date} | Risk-neutral prob. of profit: {prob_profit*100:.0f}%{' [jump-adjusted -- uses historical earnings-day moves, not IV]' if jump_adjusted else ''} | EV: ${ev:+.2f}{(' | ⚠ EARNINGS IN RV WINDOW' if regime.get('earnings_in_window') else '')}{divergence_tag}"
                 })
 
-        elif trend == "bearish" and regime["iv_regime"] == "rich" and not atm_calls.empty:
+        elif trend == "bearish" and regime["iv_regime"] == "rich" and "Credit Call Spread" in ENABLED_PAPER_STRATEGIES and not atm_calls.empty:
             short_leg = select_strike_by_delta(atm_calls)
             if short_leg is not None:
                 long_leg = next_strike_further_otm(atm_calls, short_leg['strike'], 'call')
@@ -1510,7 +1630,8 @@ def scan_single_ticker(ticker):
                     if net_credit > 0.15 and width > 0 and net_credit >= width / 3.0 and max_loss > 0:
                         breakeven = short_leg['strike'] + net_credit
                         prob_profit = 1 - prob_finish_above(spot, breakeven, short_leg['impliedVolatility'], days_to_exp, div_yield)
-                        ev = prob_profit * net_credit - (1 - prob_profit) * max_loss
+                        model_iv = (short_leg['impliedVolatility'] + long_leg['impliedVolatility']) / 2
+                        ev = expected_value([(-1, "call", short_leg['strike']), (1, "call", long_leg['strike'])], -net_credit, spot, model_iv, days_to_exp, div_yield)
 
                         def _bear_call_close_cost(S, _short=short_leg['strike'], _long=long_leg['strike'], _iv=short_leg['impliedVolatility'], _dte=days_to_exp, _dy=div_yield):
                             return bs_call_price(S, _short, _iv, _dte, _dy) - bs_call_price(S, _long, _iv, _dte, _dy)
@@ -1524,11 +1645,11 @@ def scan_single_ticker(ticker):
 
                         setups.append({
                             "ticker": ticker, "type": "Credit Call Spread", "option_type": "call", "direction": "bearish",
-                            "score": net_credit / max_loss if max_loss > 0 else 0, "prob_profit": prob_profit, "ev": ev,
+                            "score": net_credit / max_loss if max_loss > 0 else 0, "prob_profit": prob_profit, "ev": ev, "model_iv": model_iv,
                             "expiration": target_date, "spot_at_scan": spot,
                             "long_strike": long_leg['strike'], "short_strike": short_leg['strike'],
                             "net_cost": net_credit, "max_profit": net_credit,
-                            "desc": f"[BEARISH/RICH IV] SELL ${short_leg['strike']} C / BUY ${long_leg['strike']} C (Credit: ${net_credit:.2f}) | Breakeven: ${breakeven:.2f} | Max Profit: ${net_credit:.2f} (capped, kept if stock stays <= ${short_leg['strike']:.2f} at exp) | Max Loss: ${max_loss:.2f} (capped) | Take-Profit: buy back near ${take_profit_price:.2f}{exit_price_caveat(take_profit_price, spot)} to lock in ~{CREDIT_SPREAD_TAKE_PROFIT_PCT*100:.0f}% of max credit | Stop-Loss: buy back near ${stop_price:.2f} if stock rises that far (cuts loss at {CREDIT_SPREAD_STOP_LOSS_MULTIPLE:.0f}x credit received){stop_loss_caveat()} | Short Delta: {abs(short_leg.get('delta') or 0):.2f} | Exp: {target_date} | Est. Prob. of Profit: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{divergence_tag}"
+                            "desc": f"[BEARISH/RICH IV] SELL ${short_leg['strike']} C / BUY ${long_leg['strike']} C (Credit: ${net_credit:.2f}) | Breakeven: ${breakeven:.2f} | Max Profit: ${net_credit:.2f} (capped, kept if stock stays <= ${short_leg['strike']:.2f} at exp) | Max Loss: ${max_loss:.2f} (capped) | Take-Profit: buy back near ${take_profit_price:.2f}{exit_price_caveat(take_profit_price, spot)} to lock in ~{CREDIT_SPREAD_TAKE_PROFIT_PCT*100:.0f}% of max credit | Stop-Loss: buy back near ${stop_price:.2f} if stock rises that far (cuts loss at {CREDIT_SPREAD_STOP_LOSS_MULTIPLE:.0f}x credit received){stop_loss_caveat()} | Short Delta: {abs(short_leg.get('delta') or 0):.2f} | Exp: {target_date} | Risk-neutral prob. of profit: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{divergence_tag}"
                         })
 
         elif trend == "bearish" and len(atm_puts) >= 2:
@@ -1547,7 +1668,8 @@ def scan_single_ticker(ticker):
                     # Skew-aware -- same reasoning as the bull vertical fix: use the LONG
                     # leg's own IV for the breakeven probability instead of a blend.
                     prob_profit = 1 - prob_finish_above(spot, breakeven, long_leg['impliedVolatility'], days_to_exp, div_yield)  # profit if stock finishes BELOW breakeven
-                    ev = prob_profit * max_profit - (1 - prob_profit) * net_debit
+                    model_iv = avg_iv
+                    ev = expected_value([(1, "put", long_leg['strike']), (-1, "put", short_leg['strike'])], net_debit, spot, model_iv, days_to_exp, div_yield)
                     target_value = net_debit + 0.8 * max_profit
                     spread_haircut = estimate_spread_haircut(net_debit, long_leg, short_leg)
                     target_value_for_exit = clamped_target_for_exit(target_value, spread_haircut, net_debit + max_profit)
@@ -1566,14 +1688,14 @@ def scan_single_ticker(ticker):
                     )
                     setups.append({
                         "ticker": ticker, "type": "Debit Vertical", "option_type": "put", "direction": "bearish",
-                        "score": max_profit / net_debit, "prob_profit": prob_profit, "ev": ev,
+                        "score": max_profit / net_debit, "prob_profit": prob_profit, "ev": ev, "model_iv": model_iv,
                         "expiration": target_date, "spot_at_scan": spot,
                         "long_strike": long_leg['strike'], "short_strike": short_leg['strike'],
                         "net_cost": net_debit, "max_profit": max_profit,
-                        "desc": f"[BEARISH] BUY ${long_leg['strike']} P / SELL ${short_leg['strike']} P (Cost: ${net_debit:.2f}) | Breakeven: ${breakeven:.2f} | Max Loss: ${net_debit:.2f} (capped) | Max Gain: ${max_profit:.2f} (capped, hit if stock <= ${short_leg['strike']:.2f} at exp) | Exit near ${exit_price:.2f}{exit_price_caveat(exit_price, spot)} to capture ~80% of max gain | Stop-Loss near ${stop_price:.2f} if stock rises that far (cuts the loss at {STOP_LOSS_PCT*100:.0f}% of premium rather than riding to zero){stop_loss_caveat()} | Exp: {target_date} | Est. Prob. of Profit: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{divergence_tag}"
+                        "desc": f"[BEARISH] BUY ${long_leg['strike']} P / SELL ${short_leg['strike']} P (Cost: ${net_debit:.2f}) | Breakeven: ${breakeven:.2f} | Max Loss: ${net_debit:.2f} (capped) | Max Gain: ${max_profit:.2f} (capped, hit if stock <= ${short_leg['strike']:.2f} at exp) | Exit near ${exit_price:.2f}{exit_price_caveat(exit_price, spot)} to capture ~80% of max gain | Stop-Loss near ${stop_price:.2f} if stock rises that far (cuts the loss at {STOP_LOSS_PCT*100:.0f}% of premium rather than riding to zero){stop_loss_caveat()} | Exp: {target_date} | Risk-neutral prob. of profit: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{divergence_tag}"
                     })
 
-        elif trend == "neutral" and regime["iv_regime"] == "cheap" and not atm_calls.empty and not atm_puts.empty:
+        elif trend == "neutral" and regime["iv_regime"] == "cheap" and ({"Long Straddle", "Long Strangle"} & ENABLED_PAPER_STRATEGIES) and not atm_calls.empty and not atm_puts.empty:
             # IV cheap relative to actual recent movement -- premium looks underpriced for
             # the moves this stock has actually been making, so buying it (straddle/strangle)
             # is more attractive here than selling it via a butterfly.
@@ -1603,14 +1725,15 @@ def scan_single_ticker(ticker):
                     straddle_payoff_at_price(spot + em, straddle_strike) - net_cost,
                     straddle_payoff_at_price(spot - em, straddle_strike) - net_cost)
                 if 0.15 < net_cost <= 4.00 and assumed_payoff >= (net_cost * 2.0):
-                    ev = prob_profit * assumed_payoff - (1 - prob_profit) * net_cost
+                    model_iv = regime["realized_vol"]
+                    ev = expected_value([(1, "call", straddle_strike), (1, "put", straddle_strike)], net_cost, spot, model_iv, days_to_exp, div_yield)
                     setups.append({
                         "ticker": ticker, "type": "Long Straddle", "option_type": "both", "direction": "neutral",
-                        "score": assumed_payoff / net_cost, "prob_profit": prob_profit, "ev": ev,
+                        "score": assumed_payoff / net_cost, "prob_profit": prob_profit, "ev": ev, "model_iv": model_iv,
                         "expiration": target_date, "spot_at_scan": spot, "strike": straddle_strike,
                         "net_cost": net_cost, "max_profit": assumed_payoff,
                         "iv_rv_ratio": regime.get("iv_rv_ratio"), "earnings_in_window": regime.get("earnings_in_window"),
-                        "desc": f"[NEUTRAL/CHEAP IV] BUY ${straddle_strike} C + BUY ${straddle_strike} P (Cost: ${net_cost:.2f}) | Breakevens: ${breakeven_down:.2f} / ${breakeven_up:.2f} | Max Loss: ${net_cost:.2f} (capped, if stock pins exactly at ${straddle_strike}) | Target Profit @ ~1SD move: ${assumed_payoff:.2f} (uncapped upside, no clean 80%-exit price since both legs move together) | Exp: {target_date} | Est. Prob. of Profit: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{(' | ⚠ EARNINGS IN RV WINDOW' if regime.get('earnings_in_window') else '')}{divergence_tag}"
+                        "desc": f"[NEUTRAL/CHEAP IV] BUY ${straddle_strike} C + BUY ${straddle_strike} P (Cost: ${net_cost:.2f}) | Breakevens: ${breakeven_down:.2f} / ${breakeven_up:.2f} | Max Loss: ${net_cost:.2f} (capped, if stock pins exactly at ${straddle_strike}) | Target Profit @ ~1SD move: ${assumed_payoff:.2f} (uncapped upside, no clean 80%-exit price since both legs move together) | Exp: {target_date} | Risk-neutral prob. of profit: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{(' | ⚠ EARNINGS IN RV WINDOW' if regime.get('earnings_in_window') else '')}{divergence_tag}"
                     })
 
             # Long strangle: nearest OTM call above spot, nearest OTM put below spot
@@ -1633,18 +1756,19 @@ def scan_single_ticker(ticker):
                     strangle_payoff_at_price(spot + em, call_leg['strike'], put_leg['strike']) - net_cost,
                     strangle_payoff_at_price(spot - em, call_leg['strike'], put_leg['strike']) - net_cost)
                 if 0.15 < net_cost <= 4.00 and assumed_payoff >= (net_cost * 2.0):
-                    ev = prob_profit * assumed_payoff - (1 - prob_profit) * net_cost
+                    model_iv = regime["realized_vol"]
+                    ev = expected_value([(1, "call", call_leg['strike']), (1, "put", put_leg['strike'])], net_cost, spot, model_iv, days_to_exp, div_yield)
                     setups.append({
                         "ticker": ticker, "type": "Long Strangle", "option_type": "both", "direction": "neutral",
-                        "score": assumed_payoff / net_cost, "prob_profit": prob_profit, "ev": ev,
+                        "score": assumed_payoff / net_cost, "prob_profit": prob_profit, "ev": ev, "model_iv": model_iv,
                         "expiration": target_date, "spot_at_scan": spot,
                         "call_strike": call_leg['strike'], "put_strike": put_leg['strike'],
                         "net_cost": net_cost, "max_profit": assumed_payoff,
                         "iv_rv_ratio": regime.get("iv_rv_ratio"), "earnings_in_window": regime.get("earnings_in_window"),
-                        "desc": f"[NEUTRAL/CHEAP IV] BUY ${call_leg['strike']} C + BUY ${put_leg['strike']} P (Cost: ${net_cost:.2f}) | Breakevens: ${breakeven_down:.2f} / ${breakeven_up:.2f} | Max Loss: ${net_cost:.2f} (capped, if stock finishes between the two strikes) | Target Profit @ ~1SD move: ${assumed_payoff:.2f} (uncapped upside, no clean 80%-exit price since both legs move together) | Exp: {target_date} | Est. Prob. of Profit: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{(' | ⚠ EARNINGS IN RV WINDOW' if regime.get('earnings_in_window') else '')}{divergence_tag}"
+                        "desc": f"[NEUTRAL/CHEAP IV] BUY ${call_leg['strike']} C + BUY ${put_leg['strike']} P (Cost: ${net_cost:.2f}) | Breakevens: ${breakeven_down:.2f} / ${breakeven_up:.2f} | Max Loss: ${net_cost:.2f} (capped, if stock finishes between the two strikes) | Target Profit @ ~1SD move: ${assumed_payoff:.2f} (uncapped upside, no clean 80%-exit price since both legs move together) | Exp: {target_date} | Risk-neutral prob. of profit: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{(' | ⚠ EARNINGS IN RV WINDOW' if regime.get('earnings_in_window') else '')}{divergence_tag}"
                     })
 
-        elif trend == "neutral" and regime["iv_regime"] == "rich" and not atm_calls.empty and not atm_puts.empty:
+        elif trend == "neutral" and regime["iv_regime"] == "rich" and "Iron Condor" in ENABLED_PAPER_STRATEGIES and not atm_calls.empty and not atm_puts.empty:
             put_short = select_strike_by_delta(atm_puts)
             call_short = select_strike_by_delta(atm_calls)
             if put_short is not None and call_short is not None:
@@ -1660,20 +1784,21 @@ def scan_single_ticker(ticker):
                         breakeven_high = call_short['strike'] + net_credit
                         prob_profit = (prob_finish_above(spot, breakeven_low, put_short['impliedVolatility'], days_to_exp, div_yield)
                                        - prob_finish_above(spot, breakeven_high, call_short['impliedVolatility'], days_to_exp, div_yield))
-                        ev = prob_profit * net_credit - (1 - prob_profit) * max_loss
+                        model_iv = (put_short['impliedVolatility'] + put_long['impliedVolatility'] + call_short['impliedVolatility'] + call_long['impliedVolatility']) / 4
+                        ev = expected_value([(-1, "put", put_short['strike']), (1, "put", put_long['strike']), (-1, "call", call_short['strike']), (1, "call", call_long['strike'])], -net_credit, spot, model_iv, days_to_exp, div_yield)
 
                         setups.append({
                             "ticker": ticker, "type": "Iron Condor", "option_type": "both", "direction": "neutral",
-                            "score": net_credit / max_loss if max_loss > 0 else 0, "prob_profit": prob_profit, "ev": ev,
+                            "score": net_credit / max_loss if max_loss > 0 else 0, "prob_profit": prob_profit, "ev": ev, "model_iv": model_iv,
                             "expiration": target_date, "spot_at_scan": spot,
                             "put_strike": put_short['strike'], "put_long_strike": put_long['strike'],
                             "call_strike": call_short['strike'], "call_long_strike": call_long['strike'],
                             "net_cost": net_credit, "max_profit": net_credit,
-                            "desc": f"[NEUTRAL/RICH IV] SELL ${put_short['strike']} P / BUY ${put_long['strike']} P + SELL ${call_short['strike']} C / BUY ${call_long['strike']} C (Credit: ${net_credit:.2f}) | Breakevens: ${breakeven_low:.2f} / ${breakeven_high:.2f} | Max Profit: ${net_credit:.2f} (capped, kept if stock stays between the short strikes at exp) | Max Loss: ${max_loss:.2f} (capped, worse-case wing) | Take-Profit target: buy back once cost to close drops to ~{CREDIT_SPREAD_TAKE_PROFIT_PCT*100:.0f}% of credit received -- no single clean exit PRICE since both wings move independently, watch position value directly instead | Stop-Loss: cut if cost to close reaches ~{CREDIT_SPREAD_STOP_LOSS_MULTIPLE:.0f}x credit received | Put Delta: {abs(put_short.get('delta') or 0):.2f} / Call Delta: {abs(call_short.get('delta') or 0):.2f} | Exp: {target_date} | Est. Prob. of Profit: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{divergence_tag}"
+                            "desc": f"[NEUTRAL/RICH IV] SELL ${put_short['strike']} P / BUY ${put_long['strike']} P + SELL ${call_short['strike']} C / BUY ${call_long['strike']} C (Credit: ${net_credit:.2f}) | Breakevens: ${breakeven_low:.2f} / ${breakeven_high:.2f} | Max Profit: ${net_credit:.2f} (capped, kept if stock stays between the short strikes at exp) | Max Loss: ${max_loss:.2f} (capped, worse-case wing) | Take-Profit target: buy back once cost to close drops to ~{CREDIT_SPREAD_TAKE_PROFIT_PCT*100:.0f}% of credit received -- no single clean exit PRICE since both wings move independently, watch position value directly instead | Stop-Loss: cut if cost to close reaches ~{CREDIT_SPREAD_STOP_LOSS_MULTIPLE:.0f}x credit received | Put Delta: {abs(put_short.get('delta') or 0):.2f} / Call Delta: {abs(call_short.get('delta') or 0):.2f} | Exp: {target_date} | Risk-neutral prob. of profit: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{divergence_tag}"
                         })
 
-        elif trend == "neutral" and len(atm_calls) >= 3:
-            for idx in range(len(atm_calls) - 2):
+        elif trend == "neutral" and ({"Butterfly Pin", "Calendar Spread"} & ENABLED_PAPER_STRATEGIES) and len(atm_calls) >= 3:
+            for idx in (range(len(atm_calls) - 2) if "Butterfly Pin" in ENABLED_PAPER_STRATEGIES else []):
                 low_leg = atm_calls.iloc[idx].to_dict()
                 mid_leg = atm_calls.iloc[idx + 1].to_dict()
                 high_leg = atm_calls.iloc[idx + 2].to_dict()
@@ -1690,7 +1815,8 @@ def scan_single_ticker(ticker):
                         # IV rather than a 3-way blend that washes out the skew between them.
                         prob_profit = prob_finish_above(spot, breakeven_low, low_leg['impliedVolatility'], days_to_exp, div_yield) - prob_finish_above(spot, breakeven_high, high_leg['impliedVolatility'], days_to_exp, div_yield)
                         prob_profit = max(0.0, prob_profit)
-                        ev = prob_profit * max_bfly_profit - (1 - prob_profit) * net_cost
+                        model_iv = avg_iv
+                        ev = expected_value([(1, "call", low_leg['strike']), (-2, "call", mid_leg['strike']), (1, "call", high_leg['strike'])], net_cost, spot, model_iv, days_to_exp, div_yield)
                         target_value = net_cost + 0.8 * max_bfly_profit
                         spread_haircut = estimate_spread_haircut(net_cost, low_leg, mid_leg, mid_leg, high_leg)
                         target_value_for_search = clamped_target_for_exit(target_value, spread_haircut, wing_width)
@@ -1715,11 +1841,11 @@ def scan_single_ticker(ticker):
 
                         setups.append({
                             "ticker": ticker, "type": "Butterfly Pin", "option_type": "call", "direction": "neutral",
-                            "score": max_bfly_profit / net_cost, "prob_profit": prob_profit, "ev": ev,
+                            "score": max_bfly_profit / net_cost, "prob_profit": prob_profit, "ev": ev, "model_iv": model_iv,
                             "expiration": target_date, "spot_at_scan": spot,
                             "low_strike": low_leg['strike'], "mid_strike": mid_leg['strike'], "high_strike": high_leg['strike'],
                             "net_cost": net_cost, "max_profit": max_bfly_profit,
-                            "desc": f"[NEUTRAL] Pin Target ${mid_leg['strike']} (${low_leg['strike']}/{mid_leg['strike']}/{high_leg['strike']}) (Cost: ${net_cost:.2f}) | Breakevens: ${breakeven_low:.2f} / ${breakeven_high:.2f} | Max Loss: ${net_cost:.2f} (capped) | Max Gain: ${max_bfly_profit:.2f} (capped, only at exact pin ${mid_leg['strike']:.2f} at exp) | Stock needs to reach ~${exit_price:.2f}{exit_price_caveat(exit_price, spot)} to capture ~80% of max gain | Exp: {target_date} | Est. Prob. in Profit Zone: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{divergence_tag}"
+                            "desc": f"[NEUTRAL] Pin Target ${mid_leg['strike']} (${low_leg['strike']}/{mid_leg['strike']}/{high_leg['strike']}) (Cost: ${net_cost:.2f}) | Breakevens: ${breakeven_low:.2f} / ${breakeven_high:.2f} | Max Loss: ${net_cost:.2f} (capped) | Max Gain: ${max_bfly_profit:.2f} (capped, only at exact pin ${mid_leg['strike']:.2f} at exp) | Stock needs to reach ~${exit_price:.2f}{exit_price_caveat(exit_price, spot)} to capture ~80% of max gain | Exp: {target_date} | Risk-neutral prob. in profit zone: {prob_profit*100:.0f}% | EV: ${ev:+.2f}{divergence_tag}"
                         })
 
             # Calendar spread candidate: only when the near-term option is pricing in
@@ -1727,7 +1853,7 @@ def scan_single_ticker(ticker):
             # inversion) -- classic setup around an upcoming near-term catalyst. Added
             # alongside butterflies, not instead of them; the EV ranking decides which
             # surfaces higher.
-            near_date = get_near_term_expiration(expirations, target_date)
+            near_date = get_near_term_expiration(expirations, target_date) if "Calendar Spread" in ENABLED_PAPER_STRATEGIES else None
             if near_date and not atm_calls.empty:
                 try:
                     near_options = get_tradier_chain(ticker, near_date, headers)
@@ -1735,10 +1861,13 @@ def scan_single_ticker(ticker):
                     for opt in near_options:
                         if opt.get('option_type') != 'call': continue
                         g = opt.get('greeks') or {}
+                        near_iv = g.get('mid_iv') or g.get('smv_vol')
+                        if near_iv is None or near_iv <= 0.01:
+                            continue
                         near_calls_list.append({
                             'strike': opt.get('strike'), 'bid': opt.get('bid') or 0, 'ask': opt.get('ask') or 0,
                             'openInterest': opt.get('open_interest') or 0,
-                            'impliedVolatility': g.get('mid_iv') or g.get('smv_vol') or 0.35
+                            'impliedVolatility': near_iv
                         })
                     near_calls = filter_contract_liquidity(pd.DataFrame(near_calls_list))
                     if not near_calls.empty:
@@ -1769,18 +1898,29 @@ def scan_single_ticker(ticker):
                                     prob_profit = prob_finish_above(spot, cal_strike - near_em, near_leg['impliedVolatility'], near_days, div_yield) - prob_finish_above(spot, cal_strike + near_em, near_leg['impliedVolatility'], near_days, div_yield)
                                     prob_profit = max(0.0, min(1.0, prob_profit))
                                     if assumed_profit >= (net_cost * 1.0):  # lower bar than other strategies -- this estimate is coarser
-                                        ev = prob_profit * assumed_profit - (1 - prob_profit) * net_cost
+                                        model_iv = near_leg['impliedVolatility']
+                                        ev = expected_calendar_ev(spot, cal_strike, near_leg['impliedVolatility'], back_leg['impliedVolatility'], near_days, remaining_days, net_cost, div_yield)
                                         setups.append({
                                             "ticker": ticker, "type": "Calendar Spread", "option_type": "call", "direction": "neutral",
-                                            "score": assumed_profit / net_cost if net_cost > 0 else 0, "prob_profit": prob_profit, "ev": ev,
+                                            "score": assumed_profit / net_cost if net_cost > 0 else 0, "prob_profit": prob_profit, "ev": ev, "model_iv": model_iv,
                                             "expiration": target_date, "near_expiration": near_date, "spot_at_scan": spot, "strike": cal_strike,
                                             "net_cost": net_cost, "max_profit": assumed_profit,
-                                            "desc": f"[NEUTRAL/TERM STRUCTURE] SELL ${cal_strike} C {near_date} / BUY ${cal_strike} C {target_date} (Cost: ${net_cost:.2f} | Est. Value @ near exp (flat stock, unchanged IV): ${assumed_value_at_near_exp:.2f}) | Est. Prob. Stock Stays Near Strike: {prob_profit*100:.0f}% | EV: ${ev:+.2f} -- ROUGH ESTIMATE, cannot be backtested with free data{divergence_tag}"
+                                            "desc": f"[NEUTRAL/TERM STRUCTURE] SELL ${cal_strike} C {near_date} / BUY ${cal_strike} C {target_date} (Cost: ${net_cost:.2f} | Est. Value @ near exp (flat stock, unchanged IV): ${assumed_value_at_near_exp:.2f}) | Risk-neutral prob. stock stays near strike: {prob_profit*100:.0f}% | EV: ${ev:+.2f} -- ROUGH ESTIMATE, cannot be backtested with free data{divergence_tag}"
                                         })
                 except Exception:
                     pass  # calendar candidate is a bonus signal -- don't let it break the rest of the scan
     except Exception as e:
         print(f" [!] {ticker}: {e}")
+    for setup in setups:
+        setup.setdefault("paper_only", "yes")
+        setup.setdefault("data_as_of", data_as_of if 'data_as_of' in locals() else scan_now.isoformat(timespec='seconds'))
+        setup.setdefault("spot_date", spot_date if 'spot_date' in locals() else "")
+        setup.setdefault("data_stale", "yes" if ('data_stale' in locals() and data_stale) else "no")
+        if 'regime' in locals() and isinstance(regime, dict):
+            setup.setdefault("iv_rv_ratio", regime.get("iv_rv_ratio"))
+            setup.setdefault("earnings_in_window", regime.get("earnings_in_window"))
+        if not setup.get("desc", "").startswith("[PAPER ONLY]"):
+            setup["desc"] = "[PAPER ONLY] " + setup.get("desc", "")
     return setups
 
 
@@ -1804,115 +1944,124 @@ def format_setup_list(setups, header):
         section += f"{i}. [{setup['ticker'].upper()}] (Ratio: {setup['score']:.1f}:1, Est. EV: ${setup['ev']:+.2f})\n   {setup['desc']}\n\n"
     return section
 
-def run_bulk_screener(progress=print, return_setups=False):
+def run_bulk_screener(progress=print, return_setups=False, tickers=None,
+                      allow_stale_data=False, now=None, log_file=PAPER_LOG_FILE):
+    """Run the clean paper-only scan.
+
+    Defaults are deliberately conservative: trimmed liquid core universe, debit
+    verticals only, regular-session/stale-data guard, local paper_log.csv with
+    schema validation and first-seen dedupe. No broker or order path exists.
+    """
+    scan_now = _as_market_time(now)
+    is_open, reason = market_status(scan_now)
+    if not is_open and not allow_stale_data:
+        msg = (f"PAPER ONLY -- scan not run: market is {reason}. "
+               "Use --allow-stale-data only for an explicitly stale-data test; "
+               "nothing was logged.")
+        return (msg, {}) if return_setups else msg
+    if allow_stale_data:
+        progress(" [!] PAPER ONLY stale-data override enabled -- results are not live-market evidence.")
+
+    if yf is None:
+        msg = "PAPER ONLY -- yfinance is not installed. Run: pip install -r requirements.txt"
+        return (msg, {}) if return_setups else msg
+
+    selected = []
+    for ticker in (tickers or PAPER_UNIVERSE):
+        symbol = str(ticker).strip().upper()
+        if symbol and symbol not in selected:
+            selected.append(symbol)
+
     all_setups = []
     with _regime_counts_lock:
         _regime_counts.clear()
-    progress(f" [*] Universe: {len(UNIVERSE)} candidate tickers. Checking liquidity (price/volume)...")
-    liquid_tickers = filter_liquid_universe(UNIVERSE, progress=progress)
+    progress(f" [*] PAPER ONLY debit-vertical scan: {len(selected)} candidate tickers. Checking liquidity (price/volume)...")
+    liquid_tickers = filter_liquid_universe(selected, progress=progress)
     progress(f" [*] {len(liquid_tickers)} tickers passed the liquidity filter (avg volume >= {MIN_AVG_VOLUME:,}, price >= ${MIN_PRICE:.0f}).")
     if not liquid_tickers:
-        msg = "No tickers passed the liquidity filter -- check your Tradier connection or thresholds."
+        msg = "PAPER ONLY -- no tickers passed the liquidity filter; nothing was logged."
         return (msg, {}) if return_setups else msg
-    progress(f" [*] Scanning {len(liquid_tickers)} liquid tickers for options setups via parallel multithreading pools...")
-    # Lowered from 15 -- yfinance has no API key/account tier to throttle against, just
-    # Yahoo's shared-IP rate limit, and 15 threads each firing several yfinance calls per
-    # ticker threw a burst well above what one IP can sustain (confirmed live 2026-08-19:
-    # dozens of tickers dropped to "Too Many Requests" mid-scan). Combined with the
-    # retry-with-backoff in _yf_retry, a smaller pool trades some wall-clock time for
-    # actually finishing the scan instead of silently losing tickers to the rate limit.
+
+    progress(f" [*] Scanning {len(liquid_tickers)} liquid tickers (data as of {scan_now.isoformat(timespec='seconds')})...")
     with ThreadPoolExecutor(max_workers=6) as executor:
-        results = executor.map(scan_single_ticker, liquid_tickers)
+        results = executor.map(
+            lambda ticker: scan_single_ticker(ticker, now=scan_now, allow_stale_data=allow_stale_data),
+            liquid_tickers,
+        )
     for res_list in results:
-        if res_list: all_setups.extend(res_list)
+        if res_list:
+            all_setups.extend(
+                setup for setup in res_list
+                if setup.get('type') in ENABLED_PAPER_STRATEGIES
+            )
 
     with _regime_counts_lock:
         if _regime_counts:
             breakdown = ", ".join(f"{k}: {v}" for k, v in sorted(_regime_counts.items(), key=lambda x: -x[1]))
             progress(f" [*] Regime breakdown (trend/IV) across scanned tickers -- {breakdown}")
-            rich_count = sum(v for k, v in _regime_counts.items() if k.endswith("/rich"))
-            if rich_count == 0:
-                progress(" [*] NOTE: zero tickers landed in a 'rich' IV regime this run -- that's why Credit Put/Call Spreads and Iron Condors found nothing to evaluate. Not a filter being too strict, the triggering condition itself didn't occur today.")
 
+    written = 0
     if all_setups:
-        log_setups(all_setups)
-        progress(f" [*] Logged {len(all_setups)} candidate setups for future grading.")
+        try:
+            written = log_setups(all_setups, log_file=log_file)
+            progress(
+                f" [*] Paper log: {written} new candidate(s) written to {log_file}; "
+                f"{len(all_setups) - written} duplicate(s) skipped."
+            )
+        except ValueError as e:
+            progress(f" [!] {e}")
 
-    verticals = [s for s in all_setups if s['type'] == 'Debit Vertical' and s['ev'] > 0]
-    butterflies = [s for s in all_setups if s['type'] == 'Butterfly Pin' and s['ev'] > 0]
-    straddles = [s for s in all_setups if s['type'] == 'Long Straddle' and s['ev'] > 0]
-    strangles = [s for s in all_setups if s['type'] == 'Long Strangle' and s['ev'] > 0]
-    long_calls = [s for s in all_setups if s['type'] == 'Long Call' and s['ev'] > 0]
-    long_puts = [s for s in all_setups if s['type'] == 'Long Put' and s['ev'] > 0]
-    calendars = [s for s in all_setups if s['type'] == 'Calendar Spread' and s['ev'] > 0]
-    credit_puts = [s for s in all_setups if s['type'] == 'Credit Put Spread' and s['ev'] > 0]
-    credit_calls = [s for s in all_setups if s['type'] == 'Credit Call Spread' and s['ev'] > 0]
-    iron_condors = [s for s in all_setups if s['type'] == 'Iron Condor' and s['ev'] > 0]
-
+    # Show the best paper candidates even when model EV is negative after crossing
+    # the spread. That is calibration evidence, not a trade recommendation.
+    verticals = [s for s in all_setups if s['type'] == 'Debit Vertical']
     top_verticals = sorted(dedupe_best_per_ticker(verticals), key=lambda x: x['ev'], reverse=True)[:3]
-    top_butterflies = sorted(dedupe_best_per_ticker(butterflies), key=lambda x: x['ev'], reverse=True)[:3]
-    top_straddles = sorted(dedupe_best_per_ticker(straddles), key=lambda x: x['ev'], reverse=True)[:3]
-    top_strangles = sorted(dedupe_best_per_ticker(strangles), key=lambda x: x['ev'], reverse=True)[:3]
-    top_long_calls = sorted(dedupe_best_per_ticker(long_calls), key=lambda x: x['ev'], reverse=True)[:3]
-    top_long_puts = sorted(dedupe_best_per_ticker(long_puts), key=lambda x: x['ev'], reverse=True)[:3]
-    top_calendars = sorted(dedupe_best_per_ticker(calendars), key=lambda x: x['ev'], reverse=True)[:3]
-    top_credit_puts = sorted(dedupe_best_per_ticker(credit_puts), key=lambda x: x['ev'], reverse=True)[:3]
-    top_credit_calls = sorted(dedupe_best_per_ticker(credit_calls), key=lambda x: x['ev'], reverse=True)[:3]
-    top_iron_condors = sorted(dedupe_best_per_ticker(iron_condors), key=lambda x: x['ev'], reverse=True)[:3]
-
-    grouped = {
-        "Credit Put Spreads": top_credit_puts, "Credit Call Spreads": top_credit_calls,
-        "Iron Condors": top_iron_condors,
-        "Debit Verticals": top_verticals, "Butterfly Pins": top_butterflies,
-        "Long Straddles": top_straddles, "Long Strangles": top_strangles,
-        "Long Calls": top_long_calls, "Long Puts": top_long_puts,
-        "Calendar Spreads": top_calendars,
-    }
-
-    if not any([top_verticals, top_butterflies, top_straddles, top_strangles, top_long_calls, top_long_puts,
-                top_calendars, top_credit_puts, top_credit_calls, top_iron_condors]):
-        msg = "No positive-expected-value setups identified across the universe today. That's a legitimate result, not an error -- it means nothing in today's liquid universe cleared the bar once probability of profit is factored in."
+    grouped = {"Debit Verticals": top_verticals}
+    if not top_verticals:
+        msg = ("PAPER ONLY -- no debit-vertical candidates cleared the liquidity, IV, "
+               "width, and payoff filters in this scan. Nothing to grade from this run.")
         return (msg, {}) if return_setups else msg
 
-    summary = format_setup_list(top_credit_puts, "=== TOP CREDIT PUT SPREADS (1 per ticker, positive EV only) ===")
-    if not top_credit_puts:
-        summary += "=== TOP CREDIT PUT SPREADS ===\nNone found with positive estimated EV today.\n\n"
-    summary += format_setup_list(top_credit_calls, "=== TOP CREDIT CALL SPREADS (1 per ticker, positive EV only) ===")
-    if not top_credit_calls:
-        summary += "=== TOP CREDIT CALL SPREADS ===\nNone found with positive estimated EV today.\n\n"
-    summary += format_setup_list(top_iron_condors, "=== TOP IRON CONDORS (1 per ticker, positive EV only) ===")
-    if not top_iron_condors:
-        summary += "=== TOP IRON CONDORS ===\nNone found with positive estimated EV today.\n\n"
-    summary += format_setup_list(top_verticals, "=== TOP DEBIT VERTICALS (1 per ticker, positive EV only) ===")
-    if not top_verticals:
-        summary += "=== TOP DEBIT VERTICALS ===\nNone found with positive estimated EV today.\n\n"
-    summary += format_setup_list(top_butterflies, "=== TOP BUTTERFLY PINS (1 per ticker, positive EV only) ===")
-    if not top_butterflies:
-        summary += "=== TOP BUTTERFLY PINS ===\nNone found with positive estimated EV today.\n\n"
-    summary += format_setup_list(top_straddles, "=== TOP LONG STRADDLES (1 per ticker, positive EV only) ===")
-    if not top_straddles:
-        summary += "=== TOP LONG STRADDLES ===\nNone found with positive estimated EV today.\n\n"
-    summary += format_setup_list(top_strangles, "=== TOP LONG STRANGLES (1 per ticker, positive EV only) ===")
-    if not top_strangles:
-        summary += "=== TOP LONG STRANGLES ===\nNone found with positive estimated EV today.\n\n"
-    summary += format_setup_list(top_long_calls, "=== TOP LONG CALLS (1 per ticker, positive EV only) ===")
-    if not top_long_calls:
-        summary += "=== TOP LONG CALLS ===\nNone found with positive estimated EV today.\n\n"
-    summary += format_setup_list(top_long_puts, "=== TOP LONG PUTS (1 per ticker, positive EV only) ===")
-    if not top_long_puts:
-        summary += "=== TOP LONG PUTS ===\nNone found with positive estimated EV today.\n\n"
-    summary += format_setup_list(top_calendars, "=== TOP CALENDAR SPREADS (1 per ticker, positive EV only -- UNGRADABLE ESTIMATE, see USER_GUIDE.md) ===")
-    if not top_calendars:
-        summary += "=== TOP CALENDAR SPREADS ===\nNone found with positive estimated EV today.\n\n"
+    summary = (
+        "PAPER ONLY -- debit verticals only; no orders can be placed by this tool.\n"
+        "EV integrates the actual expiration payoff under the model distribution and "
+        "uses ask/bid entry pricing, so negative EV means the model sees no edge after "
+        "crossing the spread. Probability is risk-neutral, not a real-world forecast.\n\n"
+    )
+    summary += format_setup_list(
+        top_verticals,
+        "=== TOP PAPER DEBIT VERTICALS (1 per ticker, ranked by model EV) ===",
+    )
     return (summary, grouped) if return_setups else summary
 
-if __name__ == "__main__":
-    print("\n╔" + "═"*44 + "╗")
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Options Intelligence Desk -- paper-only revival")
+    parser.add_argument("--paper-scan", action="store_true",
+                        help="run the paper-only debit-vertical scan and exit")
+    parser.add_argument("--tickers", default="",
+                        help="comma-separated tickers (default: trimmed paper core universe)")
+    parser.add_argument("--allow-stale-data", action="store_true",
+                        help="explicitly allow closed-market/stale-bar testing; results are flagged stale")
+    parser.add_argument("--log-file", default=PAPER_LOG_FILE,
+                        help=f"paper log path (default: {PAPER_LOG_FILE})")
+    args = parser.parse_args(argv)
+
+    tickers = [t.strip().upper() for t in args.tickers.split(",") if t.strip()] or None
+    if args.paper_scan:
+        print(run_bulk_screener(
+            tickers=tickers,
+            allow_stale_data=args.allow_stale_data,
+            log_file=args.log_file,
+        ))
+        return 0
+
+    print("\n╔" + "═" * 44 + "╗")
     print("║          OPTIONS INTELLIGENCE DESK         ║")
-    print("╚" + "═"*44 + "╝")
-    print(" 1: Stream Live Portfolio Status (Auto-Refresh Loop)")
-    print(" 2: Run Watchlist Screener for Optimal Setups")
-    print("─"*46)
+    print("║              PAPER ONLY SCREENER           ║")
+    print("╚" + "═" * 44 + "╝")
+    print(" 1: Legacy live portfolio status (read-only tracker)")
+    print(" 2: Run paper-only debit-vertical screener")
+    print("─" * 46)
     choice = input(" -> Select active track (1 or 2): ").strip()
     if choice == "1":
         try:
@@ -1924,6 +2073,15 @@ if __name__ == "__main__":
         except KeyboardInterrupt:
             print("\n [!] Exiting live stream tracker deck.")
     elif choice == "2":
-        print(run_bulk_screener())
+        print(run_bulk_screener(
+            tickers=tickers,
+            allow_stale_data=args.allow_stale_data,
+            log_file=args.log_file,
+        ))
     else:
         print("Invalid choice selected.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

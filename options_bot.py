@@ -722,6 +722,32 @@ def strangle_payoff_at_price(price, call_strike, put_strike):
     given terminal price, before subtracting cost."""
     return max(0.0, price - call_strike) + max(0.0, put_strike - price)
 
+MAX_PLAUSIBLE_DIVIDEND_YIELD = 0.25  # 25%; above this, treat Yahoo data as bad.
+
+
+def normalize_dividend_yield(value):
+    """Convert Yahoo/yfinance ``dividendYield`` to a decimal yield.
+
+    Yahoo reports this field in percentage points: 0.47 means 0.47%, 0.85 means
+    0.85%, 1.0 means 1.0%, and 3.2 means 3.2%. It must therefore always be
+    divided by 100. Missing, zero, negative, non-finite, boolean, or implausibly
+    large values return 0.0 so a bad quote cannot silently distort the forward
+    price used by the probability/EV model.
+    """
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        percentage_points = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(percentage_points) or percentage_points <= 0:
+        return 0.0
+    decimal_yield = percentage_points / 100.0
+    if decimal_yield > MAX_PLAUSIBLE_DIVIDEND_YIELD:
+        return 0.0
+    return decimal_yield
+
+
 @lru_cache(maxsize=256)
 def get_dividend_yield(ticker):
     """Best-effort continuous dividend yield lookup (decimal, e.g. 0.032 for 3.2%). Feeds
@@ -732,11 +758,8 @@ def get_dividend_yield(ticker):
     (i.e. falls back to old no-dividend behavior) if the lookup fails for any reason --
     never blocks a scan over this."""
     try:
-        info = yf.Ticker(ticker).info
-        y = info.get("dividendYield") or 0.0
-        # yfinance has been inconsistent across versions about whether this field is
-        # already a decimal (0.032) or a whole percentage (3.2) -- normalize defensively.
-        return y / 100.0 if y > 1.0 else float(y)
+        info = yf.Ticker(ticker).info or {}
+        return normalize_dividend_yield(info.get("dividendYield"))
     except Exception:
         return 0.0
 

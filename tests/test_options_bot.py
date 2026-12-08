@@ -77,6 +77,43 @@ class FairPriceEvTests(unittest.TestCase):
         )
 
 
+class DividendYieldTests(unittest.TestCase):
+    def test_yahoo_percentage_points_are_divided_by_100(self):
+        cases = {
+            0.31: 0.0031,
+            0.47: 0.0047,
+            0.85: 0.0085,
+            1.0: 0.01,
+            1.03: 0.0103,
+            3.2: 0.032,
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertAlmostEqual(bot.normalize_dividend_yield(raw), expected)
+
+    def test_missing_zero_and_implausible_yields_return_zero(self):
+        for raw in (None, 0, 0.0, -0.47, float("nan"), float("inf"), 47, 85, 100):
+            with self.subTest(raw=raw):
+                self.assertEqual(bot.normalize_dividend_yield(raw), 0.0)
+
+    def test_get_dividend_yield_uses_percentage_point_units(self):
+        class FakeTicker:
+            def __init__(self, ticker):
+                self.info = {"dividendYield": 0.47}
+
+        original_ticker = getattr(bot.yf, "Ticker", None)
+        bot.yf.Ticker = FakeTicker
+        bot.get_dividend_yield.cache_clear()
+        try:
+            self.assertAlmostEqual(bot.get_dividend_yield("QQQ"), 0.0047)
+        finally:
+            bot.get_dividend_yield.cache_clear()
+            if original_ticker is None:
+                del bot.yf.Ticker
+            else:
+                bot.yf.Ticker = original_ticker
+
+
 class PaperLogTests(unittest.TestCase):
     def setup(self, **overrides):
         row = {

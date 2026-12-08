@@ -511,6 +511,90 @@ def expected_value(legs, entry_cost, spot, model_iv, days_to_exp, div_yield=0.0,
     return expected_terminal_payoff(legs, spot, model_iv, days_to_exp, div_yield) - entry_cost - fees
 
 
+def leg_iv_model_value(legs, spot, days_to_exp, div_yield=0.0):
+    """Skew-aware model value using each leg's own implied volatility.
+
+    legs are (quantity, option_type, strike, iv). Valuing a vertical at one flat
+    average IV manufactures edge under normal put skew: the lower-strike short put
+    carries higher IV than the long put, so flattening overvalues the spread.
+    Pricing each leg at its own IV is market-consistent -- if both quotes sit at
+    leg-IV fair value, model value equals fair debit and EV after crossing the
+    bid/ask spread is the negative spread cost, not phantom profit.
+    """
+    total = 0.0
+    for quantity, option_type, strike, iv in legs:
+        if iv is None or iv <= 0:
+            raise ValueError("Leg-IV valuation requires positive IV for every leg")
+        if option_type == "call":
+            total += quantity * bs_call_price(spot, strike, iv, days_to_exp, div_yield)
+        elif option_type == "put":
+            total += quantity * bs_put_price(spot, strike, iv, days_to_exp, div_yield)
+        else:
+            raise ValueError(f"Unknown option_type: {option_type!r}")
+    return total
+
+
+def interpolate_iv_for_strike(strike, iv_points):
+    """Interpolate IV at `strike` from (strike, iv) points in log-strike space.
+
+    Clamps outside the quoted range rather than extrapolating skew. Used for the
+    breakeven probability so probability and valuation read the same skew curve.
+    """
+    points = sorted((float(k), float(iv)) for k, iv in iv_points if k > 0 and iv and iv > 0)
+    if not points:
+        raise ValueError("IV interpolation requires at least one positive point")
+    if strike <= points[0][0]:
+        return points[0][1]
+    if strike >= points[-1][0]:
+        return points[-1][1]
+    for (k1, iv1), (k2, iv2) in zip(points, points[1:]):
+        if k1 <= strike <= k2:
+            if k1 == k2:
+                return iv1
+            weight = (math.log(strike) - math.log(k1)) / (math.log(k2) - math.log(k1))
+            return iv1 + weight * (iv2 - iv1)
+    return points[-1][1]
+
+
+def debit_vertical_metrics(option_type, long_leg, short_leg, net_debit, spot,
+                           days_to_exp, div_yield=0.0):
+    """Skew-aware EV and risk-neutral profit probability for a debit vertical.
+
+    EV = leg-IV model value - entry debit (entry already crosses the spread:
+    buy ask / sell bid). Probability uses IV interpolated to the breakeven
+    strike from the two legs' IVs, so both numbers read the same skew curve.
+    Probability is risk-neutral, not a real-world forecast.
+    """
+    if option_type not in ("call", "put"):
+        raise ValueError(f"Unknown option_type: {option_type!r}")
+    long_strike = float(long_leg['strike'])
+    short_strike = float(short_leg['strike'])
+    long_iv = float(long_leg['impliedVolatility'])
+    short_iv = float(short_leg['impliedVolatility'])
+    model_value = leg_iv_model_value(
+        [(1, option_type, long_strike, long_iv),
+         (-1, option_type, short_strike, short_iv)],
+        spot, days_to_exp, div_yield,
+    )
+    if option_type == "call":
+        breakeven = long_strike + net_debit
+    else:
+        breakeven = long_strike - net_debit
+    breakeven_iv = interpolate_iv_for_strike(
+        breakeven, [(long_strike, long_iv), (short_strike, short_iv)]
+    )
+    p_above = prob_finish_above(spot, breakeven, breakeven_iv, days_to_exp, div_yield)
+    prob_profit = p_above if option_type == "call" else 1 - p_above
+    return {
+        "model_value": model_value,
+        "ev": model_value - net_debit,
+        "breakeven": breakeven,
+        "breakeven_iv": breakeven_iv,
+        "prob_profit": min(1.0, max(0.0, prob_profit)),
+        "model_iv": (long_iv + short_iv) / 2,
+    }
+
+
 def expected_calendar_ev(spot, strike, near_iv, back_iv, near_days, remaining_days,
                          entry_cost, div_yield=0.0, grid_points=801):
     """EV of a long call calendar by integrating value at near expiration.
@@ -1561,29 +1645,30 @@ def scan_single_ticker(ticker, now=None, allow_stale_data=False):
                 net_debit = long_leg['ask'] - short_leg['bid']
                 max_profit = strike_width - net_debit
                 if 0.15 < net_debit <= 4.00 and max_profit >= (net_debit * 2.0):
-                    breakeven = long_leg['strike'] + net_debit
-                    avg_iv = (long_leg['impliedVolatility'] + short_leg['impliedVolatility']) / 2
-                    # Skew-aware: breakeven sits near the LONG strike, so use that leg's own
-                    # IV for the probability calc rather than a blended average -- OTM/ITM
-                    # strikes routinely trade at meaningfully different IV than each other
-                    # (skew), and averaging them washes that out right where it matters most.
-                    prob_profit = prob_finish_above(spot, breakeven, long_leg['impliedVolatility'], days_to_exp, div_yield)
-                    model_iv = avg_iv
-                    ev = expected_value([(1, "call", long_leg['strike']), (-1, "call", short_leg['strike'])], net_debit, spot, model_iv, days_to_exp, div_yield)
+                    # Skew-aware: value each leg at its own IV and interpolate IV to
+                    # breakeven for probability. Flat average IV manufactures edge
+                    # under normal skew (see leg_iv_model_value).
+                    metrics = debit_vertical_metrics(
+                        "call", long_leg, short_leg, net_debit, spot, days_to_exp, div_yield
+                    )
+                    breakeven = metrics["breakeven"]
+                    prob_profit = metrics["prob_profit"]
+                    model_iv = metrics["model_iv"]
+                    ev = metrics["ev"]
                     target_value = net_debit + 0.8 * max_profit
                     spread_haircut = estimate_spread_haircut(net_debit, long_leg, short_leg)
                     target_value_for_exit = clamped_target_for_exit(target_value, spread_haircut, net_debit + max_profit)
                     exit_price = exit_price_for_target(
                         "up",
-                        lambda S: bs_call_price(S, long_leg['strike'], avg_iv, days_to_exp, div_yield)
-                                  - bs_call_price(S, short_leg['strike'], avg_iv, days_to_exp, div_yield),
+                        lambda S: bs_call_price(S, long_leg['strike'], long_leg['impliedVolatility'], days_to_exp, div_yield)
+                                  - bs_call_price(S, short_leg['strike'], short_leg['impliedVolatility'], days_to_exp, div_yield),
                         spot, target_value_for_exit
                     )
                     stop_target = net_debit * (1 - STOP_LOSS_PCT)
                     stop_price = exit_price_for_target(
                         "up",
-                        lambda S: bs_call_price(S, long_leg['strike'], avg_iv, days_to_exp, div_yield)
-                                  - bs_call_price(S, short_leg['strike'], avg_iv, days_to_exp, div_yield),
+                        lambda S: bs_call_price(S, long_leg['strike'], long_leg['impliedVolatility'], days_to_exp, div_yield)
+                                  - bs_call_price(S, short_leg['strike'], short_leg['impliedVolatility'], days_to_exp, div_yield),
                         spot, stop_target
                     )
                     setups.append({
@@ -1686,27 +1771,29 @@ def scan_single_ticker(ticker, now=None, allow_stale_data=False):
                 net_debit = long_leg['ask'] - short_leg['bid']
                 max_profit = strike_width - net_debit
                 if 0.15 < net_debit <= 4.00 and max_profit >= (net_debit * 2.0):
-                    breakeven = long_leg['strike'] - net_debit
-                    avg_iv = (long_leg['impliedVolatility'] + short_leg['impliedVolatility']) / 2
-                    # Skew-aware -- same reasoning as the bull vertical fix: use the LONG
-                    # leg's own IV for the breakeven probability instead of a blend.
-                    prob_profit = 1 - prob_finish_above(spot, breakeven, long_leg['impliedVolatility'], days_to_exp, div_yield)  # profit if stock finishes BELOW breakeven
-                    model_iv = avg_iv
-                    ev = expected_value([(1, "put", long_leg['strike']), (-1, "put", short_leg['strike'])], net_debit, spot, model_iv, days_to_exp, div_yield)
+                    # Skew-aware -- same reasoning as the bull vertical: leg-IV
+                    # valuation, IV interpolated to breakeven for probability.
+                    metrics = debit_vertical_metrics(
+                        "put", long_leg, short_leg, net_debit, spot, days_to_exp, div_yield
+                    )
+                    breakeven = metrics["breakeven"]
+                    prob_profit = metrics["prob_profit"]
+                    model_iv = metrics["model_iv"]
+                    ev = metrics["ev"]
                     target_value = net_debit + 0.8 * max_profit
                     spread_haircut = estimate_spread_haircut(net_debit, long_leg, short_leg)
                     target_value_for_exit = clamped_target_for_exit(target_value, spread_haircut, net_debit + max_profit)
                     exit_price = exit_price_for_target(
                         "down",
-                        lambda S: bs_put_price(S, long_leg['strike'], avg_iv, days_to_exp, div_yield)
-                                  - bs_put_price(S, short_leg['strike'], avg_iv, days_to_exp, div_yield),
+                        lambda S: bs_put_price(S, long_leg['strike'], long_leg['impliedVolatility'], days_to_exp, div_yield)
+                                  - bs_put_price(S, short_leg['strike'], short_leg['impliedVolatility'], days_to_exp, div_yield),
                         spot, target_value_for_exit
                     )
                     stop_target = net_debit * (1 - STOP_LOSS_PCT)
                     stop_price = exit_price_for_target(
                         "down",
-                        lambda S: bs_put_price(S, long_leg['strike'], avg_iv, days_to_exp, div_yield)
-                                  - bs_put_price(S, short_leg['strike'], avg_iv, days_to_exp, div_yield),
+                        lambda S: bs_put_price(S, long_leg['strike'], long_leg['impliedVolatility'], days_to_exp, div_yield)
+                                  - bs_put_price(S, short_leg['strike'], short_leg['impliedVolatility'], days_to_exp, div_yield),
                         spot, stop_target
                     )
                     setups.append({

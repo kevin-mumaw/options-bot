@@ -12,12 +12,13 @@ passed:
 Then see the calibration summary at the end -- it tells you whether this tool's
 probability/EV estimates are actually tracking reality, or need recalibrating.
 """
+import argparse
 import csv
 import os
 from datetime import datetime, timedelta
 import yfinance as yf
 
-LOG_FILE = "backtest_log.csv"
+LOG_FILE = "paper_log.csv"  # fresh paper log; legacy backtest_log.csv is archived/corrupted
 
 
 def call_vertical_payoff(spot_at_exp, long_strike, short_strike):
@@ -102,7 +103,12 @@ def grade_log(log_file=LOG_FILE):
         return
 
     with open(log_file, "r", newline="") as f:
-        rows = list(csv.DictReader(f))
+        reader = csv.DictReader(f)
+        fieldnames = reader.fieldnames or []
+        if "schema_version" not in fieldnames or "paper_only" not in fieldnames:
+            print(f"Refusing to grade {log_file}: not a paper-log schema file.")
+            return
+        rows = list(reader)
 
     today = datetime.now()
     graded_count = 0
@@ -152,6 +158,10 @@ def grade_log(log_file=LOG_FILE):
                 float(row["call_strike"]), float(row["call_long_strike"])
             )
             payoff = net_cost - value_owed
+        elif row["type"] == "Calendar Spread":
+            row["graded"] = "not_gradable"
+            graded_count += 1
+            continue
         else:
             continue
 
@@ -168,7 +178,7 @@ def grade_log(log_file=LOG_FILE):
 
     if graded_count:
         with open(log_file, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(rows)
 
@@ -194,6 +204,9 @@ def print_calibration_report(rows):
         ("Long Strangles (Neutral, Cheap IV)", lambda r: r["type"] == "Long Strangle"),
         ("Long Calls (Bullish, Cheap IV)", lambda r: r["type"] == "Long Call"),
         ("Long Puts (Bearish, Cheap IV)", lambda r: r["type"] == "Long Put"),
+        ("Credit Put Spreads", lambda r: r["type"] == "Credit Put Spread"),
+        ("Credit Call Spreads", lambda r: r["type"] == "Credit Call Spread"),
+        ("Iron Condors", lambda r: r["type"] == "Iron Condor"),
     ]
 
     for label, match_fn in buckets:

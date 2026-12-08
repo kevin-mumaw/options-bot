@@ -1,4 +1,4 @@
-﻿"""
+"""
 Run this from the SAME folder as options_bot.py and your .env file.
 
 Usage:  python diagnose_scan.py SPY
@@ -9,9 +9,6 @@ import os
 import pandas as pd
 import yfinance as yf
 from datetime import datetime, timedelta
-from dotenv import load_dotenv
-
-load_dotenv()
 
 ticker = sys.argv[1].upper() if len(sys.argv) > 1 else "SPY"
 print(f"--- Diagnosing {ticker} ---")
@@ -89,7 +86,7 @@ for _, opt in chain.calls.iterrows():
         'bid': opt.get('bid') or 0,
         'ask': opt.get('ask') or 0,
         'openInterest': opt.get('openInterest') or 0,
-        'impliedVolatility': opt.get('impliedVolatility') or 0.35
+        'impliedVolatility': opt.get('impliedVolatility')
     })
 
 calls = pd.DataFrame(contracts_list)
@@ -110,9 +107,9 @@ print(f"ATM calls (within 10% of spot ${spot:.2f}): {len(atm_calls)}")
 print(f"ATM strikes: {sorted(atm_calls['strike'].tolist())}")
 
 avg_iv = atm_calls['impliedVolatility'].mean() if not atm_calls.empty else 0
-print(f"Average IV of ATM calls: {avg_iv:.3f} (need >= 0.20)")
-if avg_iv < 0.20:
-    print("STOP: volatility filter rejected this ticker.")
+print(f"Average IV of ATM calls: {avg_iv:.3f} (missing/placeholder IV is rejected)")
+if not avg_iv or avg_iv <= 0.01:
+    print("STOP: no usable IV data.")
     sys.exit(1)
 
 print("\nPassed all filters through volatility check.")

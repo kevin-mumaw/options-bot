@@ -19,8 +19,10 @@ no order-execution code. The clean revival defaults are deliberately narrow:
   experimental calendar). It does **not** use the old binary
   `prob × max_profit − (1−prob) × max_loss` approximation. Entry pricing crosses
   the spread (buy ask / sell bid), so negative EV means the model sees no edge
-  after spread cost. Displayed probability is risk-neutral, not a real-world
-  forecast.
+  after spread cost. Debit verticals are valued leg-by-leg at each leg's own IV
+  (skew-aware); flat average IV manufactures phantom edge under normal put skew.
+  Profit probability uses IV interpolated to the breakeven strike from the same
+  skew curve. Displayed probability is risk-neutral, not a real-world forecast.
 
 ## Small paper scan
 

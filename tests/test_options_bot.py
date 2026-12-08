@@ -114,6 +114,66 @@ class DividendYieldTests(unittest.TestCase):
                 bot.yf.Ticker = original_ticker
 
 
+class SkewAwareValuationTests(unittest.TestCase):
+    spot = 100.0
+    days = 38
+
+    def test_put_skew_fair_quotes_no_phantom_edge(self):
+        # Normal put skew: lower-strike short put carries higher IV.
+        long_leg = {"strike": 100, "impliedVolatility": 0.28}
+        short_leg = {"strike": 95, "impliedVolatility": 0.36}
+        fair_long = bot.bs_put_price(self.spot, 100, 0.28, self.days)
+        fair_short = bot.bs_put_price(self.spot, 95, 0.36, self.days)
+        # Cross a realistic $0.05 spread on each leg: buy ask, sell bid.
+        net_debit = (fair_long + 0.025) - (fair_short - 0.025)
+        metrics = bot.debit_vertical_metrics(
+            "put", long_leg, short_leg, net_debit, self.spot, self.days
+        )
+        # EV is exactly the negative spread cost, not phantom positive edge.
+        self.assertAlmostEqual(metrics["ev"], -0.05, places=9)
+        self.assertLess(metrics["ev"], 0)
+        # The old flat-average-IV method manufactured positive EV here.
+        flat_ev = bot.expected_value(
+            [(1, "put", 100), (-1, "put", 95)],
+            net_debit, self.spot, (0.28 + 0.36) / 2, self.days,
+        )
+        self.assertGreater(flat_ev, 0.10)
+        self.assertTrue(0.0 < metrics["prob_profit"] < 1.0)
+        # Breakeven IV is interpolated between the leg IVs, not averaged flat.
+        self.assertTrue(0.28 < metrics["breakeven_iv"] < 0.36)
+
+    def test_call_skew_fair_quotes_no_phantom_edge(self):
+        # Call skew: higher-strike short call carries lower IV.
+        long_leg = {"strike": 100, "impliedVolatility": 0.30}
+        short_leg = {"strike": 105, "impliedVolatility": 0.24}
+        fair_long = bot.bs_call_price(self.spot, 100, 0.30, self.days)
+        fair_short = bot.bs_call_price(self.spot, 105, 0.24, self.days)
+        net_debit = (fair_long + 0.025) - (fair_short - 0.025)
+        metrics = bot.debit_vertical_metrics(
+            "call", long_leg, short_leg, net_debit, self.spot, self.days
+        )
+        self.assertAlmostEqual(metrics["ev"], -0.05, places=9)
+        self.assertLess(metrics["ev"], 0)
+        self.assertTrue(0.0 < metrics["prob_profit"] < 1.0)
+        self.assertTrue(0.24 < metrics["breakeven_iv"] < 0.30)
+
+    def test_leg_iv_value_at_mid_quotes_equals_fair_debit(self):
+        value = bot.leg_iv_model_value(
+            [(1, "put", 100, 0.28), (-1, "put", 95, 0.36)],
+            self.spot, self.days,
+        )
+        fair = (bot.bs_put_price(self.spot, 100, 0.28, self.days)
+                - bot.bs_put_price(self.spot, 95, 0.36, self.days))
+        self.assertAlmostEqual(value, fair, places=12)
+
+    def test_iv_interpolation_clamps_outside_range(self):
+        points = [(95, 0.36), (100, 0.28)]
+        self.assertEqual(bot.interpolate_iv_for_strike(90, points), 0.36)
+        self.assertEqual(bot.interpolate_iv_for_strike(110, points), 0.28)
+        mid = bot.interpolate_iv_for_strike(97.5, points)
+        self.assertTrue(0.28 < mid < 0.36)
+
+
 class PaperLogTests(unittest.TestCase):
     def setup(self, **overrides):
         row = {

@@ -14,6 +14,10 @@ no order-execution code. The clean revival defaults are deliberately narrow:
   explicitly used for a flagged stale-data test.
 - **IV:** missing or placeholder IV is rejected. The scanner never substitutes a
   fabricated default IV.
+- **Dividend yield:** Yahoo/yfinance `dividendYield` is treated as percentage
+  points (`0.47` means 0.47%, `1.0` means 1.0%). Missing, non-finite, or
+  implausibly large yields are treated as 0 rather than distorting the forward
+  price.
 - **EV:** expected value integrates the actual expiration payoff over the model
   distribution (closed-form Black-Scholes leg values; numeric integration for the
   experimental calendar). It does **not** use the old binary
@@ -51,14 +55,39 @@ The paper logger:
   model IV, probability, and EV;
 - writes locally only. There is no GitHub-token log sync in the paper path.
 
-After expirations pass, grade the paper log with:
+## Paper calibration workflow
+
+Calibration means checking whether the model's predictions match later outcomes.
+It does not prove an edge by itself; it proves whether the probability and EV
+numbers are honest enough to evaluate.
+
+1. Run the paper scan during regular market hours. New setups are appended to
+   `paper_log.csv`; repeats are deduped.
+2. Repeat on a regular cadence, such as weekly, to build a sample across
+   different market days. Keep one paper log; do not split the sample across
+   machines or files.
+3. After expirations pass, grade expired setups before the next scan:
 
 ```powershell
 python grade_backtest.py
 ```
 
+4. Compare predicted probability and EV with actual terminal outcomes. For
+   example, setups predicted near 40% profit probability should win roughly
+   40% of the time if the model is calibrated. EV near zero or slightly
+   negative after crossing the spread is expected for fairly priced liquid
+   verticals.
+5. Suggested starting bar before considering real money: 50+ graded, deduped
+   setups with predicted-vs-actual calibration within about 10 percentage
+   points, plus a separately decided maximum risk per trade.
+
 Grading uses the underlying close near expiration and the exact terminal payoff.
 Calendar spreads are marked `not_gradable` (they are disabled in the paper phase).
+
+Rows from invalid model runs are preserved in dated
+`paper_log_quarantine_*.csv` files with explanatory notes. Quarantined rows are
+evidence of a bug, not calibration data: do not grade them or include them in
+predicted-vs-actual results.
 
 ## Tests
 
@@ -76,6 +105,7 @@ python -m unittest discover -s tests -v
 |---|---|
 | `options_bot.py` | Paper screener + legacy read-only portfolio tracker |
 | `paper_log.csv` | Fresh paper candidate log (schema v1) |
+| `paper_log_quarantine_*.csv` | Invalid paper rows preserved for audit; do not grade |
 | `grade_backtest.py` | Grades expired paper setups and reports calibration |
 | `tests/test_options_bot.py` | Offline regression tests |
 | `diagnose_scan.py` | One-ticker data-pipeline diagnostic |

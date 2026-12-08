@@ -30,7 +30,13 @@ no order-execution code. The clean revival defaults are deliberately narrow:
 
 ## Small paper scan
 
-Install dependencies, then run a small scan during regular market hours:
+Kevin does not need to be home during market hours for the weekly calibration
+run. Muse runs the scheduled paper scan during regular market hours
+(Wednesdays about 2:55 p.m. ET), grades expired rows, appends new paper rows,
+and reports the result for Kevin to read later.
+
+The commands below are only for running a scan locally yourself. Install
+dependencies, then run a small scan during regular market hours:
 
 ```powershell
 pip install -r requirements.txt
